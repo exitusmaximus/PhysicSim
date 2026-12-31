@@ -2,6 +2,16 @@
 
 Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
 
+## 0.10.0 · 2026-12-31
+
+Parts made of several bodies.
+
+- New part to choose: a 4-into-1 exhaust header made of 31 bodies.
+- The box and grid adapt to the part, so narrow pipes no longer close up and drop to external flow.
+- Ports side by side on one flange start as inlets together.
+- Port areas are measured on the mesh. In thin-walled pipes they were about 30% too small, and too little air went in.
+- Hairline gaps between fitted bodies no longer leak.
+
 ## 0.9.0 · 2026-12-31
 
 Several inlets, pulses and resonance, all in **Sealed inlet** mode.

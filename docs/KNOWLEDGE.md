@@ -109,9 +109,15 @@ Checks with one pulse into air at rest, 20 °C, measured from the zero crossings
 
 Without refinement the pipe rang about 14% slow and died out faster. The calculated values include the usual end corrections, which are estimates for the box.
 
-Each inlet's speed is trimmed by up to 25% for the way the grid rounds its opening, because identical pipes six cells wide otherwise got up to 12% different air. On such pipes the outflow reads about 7% below the inflow.
+Each inlet's speed is trimmed, by −20% to +60%, for the way the grid rounds its opening: identical pipes six cells wide otherwise got up to 12% different air, and thin walls, which are thickened to 1.44 cells, take a third of a narrow bore. Port areas come from the mesh itself (`measure_hole`), not from cells. On such pipes the outflow reads about 7% below the inflow.
 
 Outlets are metered two cells inside the mouth: air flowing back in reaches the mouth from all sides, so a meter there misses part of it.
+
+### Parts made of several bodies
+
+The 4-into-1 exhaust (`parts/`, 31 overlapping bodies, bores about 39 mm, walls about 2 mm) failed in 0.9.0 because the default box left it 12 mm cells. The bores closed on the grid and the page fell back to external flow. `fit` in the worker now picks the box and grid. At 128 cells (6.9 mm) the outflow is within 1% of the inflow.
+
+A gap between two bodies leaks if a layer of cell centers lands in it, so it depends on the grid. `seal_thin_walls` closes gaps up to a quarter of a cell.
 
 ## Views
 

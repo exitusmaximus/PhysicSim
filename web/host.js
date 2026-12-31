@@ -6,6 +6,8 @@ const padding = mode => [[1.5, 1.75, 0.75], [0.08, 0.08, 0.08], [0.5, 0.5, 0.5]]
 
 // Numbers per port from the worker: id, center, outward normal, radius, area.
 const PORT = 9, SLOTS = 16, WINDOW = 256;
+// Base cells across the narrowest port that a new part or mode starts with, if the largest grid allows it.
+const MIN_ACROSS = 4;
 // One color per inlet, the same as SOURCE in the particle shader. Inlets after the eighth share gray.
 const sources = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263", "#9bacbf"];
 const sourceColor = slot => sources[Math.min(slot, 8)];
@@ -25,6 +27,20 @@ function signal(on, t, width, pull) {
     if (Math.abs(v) > Math.abs(best)) best = v;
   }
   return best;
+}
+
+// Ports side by side on one flange, as a bit set. 0 when no two share a flange or nothing would be left to blow out of.
+function flange(ports) {
+  const list = [];
+  for (let i = 0; i < Math.min(ports.length, 32 * PORT); i += PORT) list.push(ports.subarray(i, i + PORT));
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  let best = [];
+  for (const p of list) {
+    const n = p.subarray(4, 7);
+    const same = list.filter(q => dot(n, q.subarray(4, 7)) > 0.95 && Math.abs(dot(n, q.subarray(1, 4)) - dot(n, p.subarray(1, 4))) < 0.5 * p[7]);
+    if (same.length > best.length) best = same;
+  }
+  return best.length > 1 && best.length < ports.length / PORT && best.length <= SLOTS ? best.reduce((sum, q) => sum + 2 ** q[0], 0) : 0;
 }
 
 function geometryWorker() {
@@ -47,6 +63,30 @@ function geometryWorker() {
     try {
       const args = () => [c.axis, c.mode, c.grid];
       const params = () => [c.up, c.down, c.side, c.inlet, c.re, c.enclosure];
+      const build = () => wasm.sim_rebuild(sim, ...args(), c.inPort, c.outPort, ...params(), c.turnX, c.turnY, c.turnZ, c.inlets, c.closed, c.drive);
+      const share = () => {
+        const inlets = c.mode === 2 && !c.inlets ? flange(copy(wasm.sim_copy_openings, wasm.sim_get_opening_count(sim) * PORT)) : 0;
+        if (inlets) c.inPort = 31 - Math.clz32(inlets & -inlets);
+        return c.inlets ||= inlets;
+      };
+      // Tightens the box and refines the grid until the narrowest port of the loaded part is wide enough to carry the flow.
+      const fit = () => {
+        if (wasm.sim_get_opening_count(sim) < 2) return -23;
+        const info = copy(wasm.sim_get_domain_info, 23), base = c.grid;
+        const size = Math.max(...[4, 5, 6].map(i => info[i + 3] - info[i])), width = info[21] * info[3];
+        const tight = c.mode === 2 ? 0.25 : c.up;
+        let rc = -24;
+        share();
+        for (const [room, grid] of [[c.up, base], [tight, 96], [tight, 128], [tight, 160]]) {
+          c.up = c.down = c.side = room;
+          c.grid = Math.max(base, grid);
+          if (grid < 160 && width * c.grid < MIN_ACROSS * size * (1 + 2 * room)) continue;
+          rc = build();
+          if (rc !== -24) break;
+        }
+        if (c.grid !== base) c.base = base;
+        return rc;
+      };
       let rc = 0, shaders;
       if (!sim) {
         wasm = (await ready).instance.exports;
@@ -64,21 +104,26 @@ function geometryWorker() {
         if (!ptr) throw Error("Insufficient WASM memory for this STL.");
         try {
           new Uint8Array(wasm.memory.buffer, ptr, file.size).set(new Uint8Array(await file.arrayBuffer()));
-          const load = () => wasm.sim_load_stl(sim, ptr, file.size, ...args(), ...params());
-          rc = load();
-          if (c.mode && (rc === -23 || rc === -24)) {
-            c.mode = 0;
+          // The outside always builds, so load the part there first and then look for a way through it.
+          rc = wasm.sim_load_stl(sim, ptr, file.size, c.axis, 0, c.grid, ...padding(0), c.inlet, c.re, c.enclosure);
+          const start = { ...c };
+          if (!rc) rc = fit();
+          if (rc === -23 || rc === -24) {
+            Object.assign(c, start, { mode: 0 });
+            delete c.base;
             [c.up, c.down, c.side] = padding(0);
             // Meet a solid part with level air, not from below or above.
             if (c.axis === c.vertical) c.axis = c.level;
-            rc = load();
+            rc = build();
           }
         } finally { wasm.blood_free(ptr, file.size); }
       } else if (preset != null) {
         rc = wasm.sim_load_preset(sim, preset, ...args(), ...params());
       } else {
-        rc = wasm.sim_rebuild(sim, ...args(), c.inPort, c.outPort, ...params(), c.turnX, c.turnY, c.turnZ, c.inlets, c.closed, c.drive);
+        rc = c.fit ? fit() : build();
+        if (!rc && !c.inlets && share()) rc = build();
       }
+      delete c.fit;
       if (rc === -23) throw Error("This mode needs at least two open ports.");
       if (rc === -24) throw Error("No connected flow path. Choose other ports or increase grid resolution.");
       if (rc === -40) throw Error("Too many cells for the GPU. Reduce the grid resolution.");
@@ -286,7 +331,7 @@ function upload(data) {
   // The grid rounds each opening to whole cells. Make up for it, so that equal ports deliver equal air.
   for (const m of meters) {
     const real = ports[PORT * m.id + 8] / Math.max(...m.normal.map(Math.abs));
-    m.trim = Math.max(0.8, Math.min(1.25, real / m.area)) || 1;
+    m.trim = Math.max(0.8, Math.min(1.6, real / m.area)) || 1;
     if (m.slot >= 0) sim[31 + 4 * m.slot] = speed * m.trim;
   }
   const meterData = new Float32Array(5 * Math.max(1, meters.length)), meterInts = new Uint32Array(meterData.buffer);
@@ -1001,9 +1046,23 @@ function turnPart() {
   worker.postMessage({ config: { ...config, ...Object.fromEntries(turns.map(id => [id, +$(id).value])) }, live: true });
 }
 
-function rebuild(source) {
+// Parts that come with the site load like the user's own files.
+async function loadPart(option) {
+  $("setup").disabled = $("restart").disabled = true;
+  showStatus("Downloading the part…");
+  try {
+    const res = await fetch("../parts/" + option.value + ".gz");
+    if (!res.ok) throw Error(res.status);
+    const stl = await new Response(res.body.pipeThrough(new DecompressionStream("gzip"))).blob();
+    rebuild("stl", new File([stl], option.text), option.value);
+  } catch {
+    showSettings();
+    showStatus("The part could not be downloaded.", true);
+  }
+}
+
+function rebuild(source, file = source === "stl" ? $("stl").files[0] : null, part = "file") {
   if (turns.includes(source)) return;
-  const file = source === "stl" ? $("stl").files[0] : null;
   if (source === "stl" && !file) return;
   for (const id of fields) if (!$(id).reportValidity()) return;
   const c = Object.fromEntries(fields.map(id => [id, +$(id).value]));
@@ -1023,7 +1082,7 @@ function rebuild(source) {
     c.inPort = 31 - Math.clz32(c.inlets & -c.inlets);
   }
   const preset = source === "preset" ? +$("preset").value : null;
-  c.preset = file ? "file" : $("preset").value;
+  c.preset = file ? part : $("preset").value;
   c.name = file ? file.name : preset != null ? $("preset").selectedOptions[0].text : config.name;
   if (preset != null || file) for (const id of turns) c[id] = 0;
   if (preset != null) {
@@ -1035,7 +1094,12 @@ function rebuild(source) {
   // The worker falls back to external flow when a file has no usable ports.
   if (file) c.mode = 2;
   else if (!c.mode && (source === "inPort" || source === "outPort")) c.mode = 1;
-  if (preset != null || c.mode !== config.mode) [c.up, c.down, c.side] = padding(c.mode);
+  if (preset != null || file || c.mode !== config.mode) {
+    [c.up, c.down, c.side] = padding(c.mode);
+    // Undo a grid that was refined for the last part or mode, unless the user has moved the slider since.
+    if (config?.base && c.grid === config.grid) c.grid = config.base;
+    c.fit = c.mode > 0;
+  } else if (c.grid === config.grid) c.base = config.base;
   if (source === "axis" || preset != null || file) {
     c.inPort = c.outPort = -1;
     c.inlets = c.closed = 0;
@@ -1132,7 +1196,11 @@ async function boot() {
   worker = new Worker(import.meta.url, { type: "module" });
   worker.onmessage = e => receive(e.data).catch(fail);
   worker.onerror = e => fail(Error(e.message || "The geometry worker could not start."));
-  $("setup").onchange = e => rebuild(e.target.id);
+  $("setup").onchange = e => {
+    const option = e.target.id === "preset" && e.target.selectedOptions[0];
+    if (option && option.value.endsWith(".stl")) loadPart(option);
+    else rebuild(e.target.id);
+  };
   $("enclosure").oninput = showEnclosure;
   $("grid").oninput = e => { $("gridVal").value = e.target.value + " cells"; };
   $("inlet").oninput = e => { $("inletVal").value = (+e.target.value).toFixed(3) + " cells/step"; };

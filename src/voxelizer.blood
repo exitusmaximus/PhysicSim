@@ -260,8 +260,11 @@ priv fn seal_thin_walls(
                     let face = tris[nearest[idx].to_u64()]
                     if Vec3.dot(face.normal, t.normal) > -0.5 { continue }
                     let p = Vec3 { x: (x.to_f32() + 0.5) * h, y: (y.to_f32() + 0.5) * h, z: (z.to_f32() + 0.5) * h }
-                    // Equal signs mean two walls facing each other across a gap.
-                    if Vec3.dot(Vec3.sub(p, face.v0), face.normal) * Vec3.dot(Vec3.sub(p, t.v0), t.normal) >= 0.0 { continue }
+                    // Equal signs mean two walls facing each other across a gap. Parts fitted
+                    // together leave hairline ones, which must not leak where a cell happens to land.
+                    let front = Vec3.dot(Vec3.sub(p, face.v0), face.normal)
+                    let back = Vec3.dot(Vec3.sub(p, t.v0), t.normal)
+                    if front * back >= 0.0 && (front < 0.0 || front + back > 0.25 * h) { continue }
                     if sdf[idx] + point_to_triangle_dist(p, t.v0, t.v1, t.v2) <= 2.0 * band { wall_mask[idx] = 1 }
                 }
             }
@@ -389,6 +392,52 @@ priv fn find_mouths(dims: GridDims, wall_mask: [u8]) -> (Vec<u32>, u32) {
     (best, best_count)
 }
 
+/// Exact area and radius of the hole around `center` in the plane with normal `n`, from the nearest wall
+/// in each direction. (0, 0) if the center lies in the open in some direction.
+priv fn measure_hole(tris: [Triangle], center: Vec3, n: Vec3) -> (f32, f32) {
+    let rays: u64 = 256
+    let axis = if n.x.abs() < 0.6 { Vec3 { x: 1.0, y: 0.0, z: 0.0 } } else { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+    let u = Vec3.cross(n, axis).normalize()
+    let v = Vec3.cross(n, u)
+    let step = 6.2831853 / rays.to_f32()
+    let reach: Vec<f32> = Vec.filled(rays, std.f32.INFINITY)
+    for ti in 0..tris.len() {
+        let p: Vec<Vec3> = [Vec3.sub(tris[ti].v0, center), Vec3.sub(tris[ti].v1, center), Vec3.sub(tris[ti].v2, center)]
+        let above = (Vec3.dot(p[0], n) > 0.0, Vec3.dot(p[1], n) > 0.0, Vec3.dot(p[2], n) > 0.0)
+        if above.0 == above.1 && above.1 == above.2 { continue }
+        // The cut through the plane is a segment between two edges.
+        let cut: Vec<Vec3> = []
+        for k in 0..3 {
+            let a = p[k]
+            let b = p[(k + 1) % 3]
+            let da = Vec3.dot(a, n)
+            let db = Vec3.dot(b, n)
+            if (da > 0.0) != (db > 0.0) { cut.push(Vec3.add(a, Vec3.scale(Vec3.sub(b, a), da / (da - db)))) }
+        }
+        if cut.len() < 2 { continue }
+        let (ax, ay) = (Vec3.dot(cut[0], u), Vec3.dot(cut[0], v))
+        let (bx, by) = (Vec3.dot(cut[1], u), Vec3.dot(cut[1], v))
+        for k in 0..rays {
+            let c = (step * k.to_f32()).cos()
+            let s = (step * k.to_f32()).sin()
+            let ha = c * ay - s * ax
+            let hb = c * by - s * bx
+            if (ha > 0.0) == (hb > 0.0) { continue }
+            let t = ha / (ha - hb)
+            let r = c * (ax + t * (bx - ax)) + s * (ay + t * (by - ay))
+            if r > 0.0 && r < reach[k] { reach[k] = r }
+        }
+    }
+    let area: f32 = 0.0
+    let radius: f32 = 0.0
+    for k in 0..rays {
+        if reach[k].is_infinite() { return (0.0, 0.0) }
+        area += 0.5 * step * reach[k] * reach[k]
+        radius = std.f32.max(radius, reach[k])
+    }
+    (area, radius)
+}
+
 /// Finds the ports of a closed mesh with real wall thickness, such as a CAD duct.
 /// Always searches at full resolution, so port numbers do not depend on the chosen grid.
 pub fn detect_ports(tris: [Triangle], target: DomainBox) -> Vec<Opening> fails { SimError } {
@@ -435,7 +484,12 @@ pub fn detect_ports(tris: [Triangle], target: DomainBox) -> Vec<Opening> fails {
         let normal = out.normalize()
         // The mouth surface is half a cell inside the first open layer.
         let centroid = Vec3.add(Vec3.sub(Vec3.scale(sum, 1.0 / cells), Vec3.scale(normal, 0.5 * domain.h)), shift)
-        ports.push(Opening { id: 0, centroid, normal, radius, area: out.len() * domain.h * domain.h, edge_count: 0 })
+        let area = out.len() * domain.h * domain.h
+        // Walls thinner than two cells take room from the bore on the grid, so measure the mesh a cell inside.
+        // shortcut: only holes seen whole from their middle, others keep the count of cells.
+        let (exact, reach) = measure_hole(tris, Vec3.sub(centroid, Vec3.scale(normal, domain.h)), normal)
+        if exact > 0.7 * area && exact < 2.0 * area { area = exact; radius = reach }
+        ports.push(Opening { id: 0, centroid, normal, radius, area, edge_count: 0 })
     }
     sort_openings_by_area_desc(mut ports)
     ports

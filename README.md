@@ -17,7 +17,7 @@ To run it locally, serve the included build on loopback from the repository root
 python3 -m http.server 8080 --bind 127.0.0.1
 ```
 
-Then open `http://127.0.0.1:8080/web/`. The sphere starts in external flow. Select **Venturi pipe** for internal flow, **Cylinder** for crossflow, or **Load STL** for a binary or ASCII mesh.
+Then open `http://127.0.0.1:8080/web/`. The sphere starts in external flow. Select **Venturi pipe** for internal flow, **Cylinder** for crossflow, **4-into-1 exhaust** for a header built from 31 bodies (a 4 MB download), or **Load STL** for a binary or ASCII mesh.
 
 - **Up axis** picks the STL axis that points up on screen, Z by default. It only turns the view; **Flow axis** sets where the air goes. An STL without ports that would be blown along the up axis loads with level flow instead.
 - **Rotate part** turns the part by up to 90° each way about the fixed STL axes, first X, then Y, then Z. The enclosure refits at every step while the air keeps moving. Ports turn with the part. Each step carries the flow over at base-cell detail, so small eddies need a moment to form again. Loading a part or choosing a preset resets the angles.
@@ -53,6 +53,10 @@ In adaptive mode the worker voxelizes the STL at half spacing and records which 
 The selected STL axis maps to simulation +Z. The domain retains the original mesh scale. Padding enlarges the box and the grid rounds outward to whole cubic cells. The longest axis is adjustable from 24 to 160 cells. The panel warns when the narrowest opening has fewer than eight cells across. The other axes have a minimum of 12 cells.
 
 A closed STL is solid only where cell centers lie inside the mesh, so holes, bores and open cavities carry flow and walls keep their thickness. Walls thinner than about 1.44 cells are thickened to that size to stop leaks. A hole needs at least one cell across it, so raise the grid resolution or shrink the enclosure for small features. Sealed voids stay solid. An STL with open boundary loops has no inside, so its surface is still treated as a wall about 1.44 cells thick.
+
+A part may consist of several bodies that overlap, touch or fit together, such as flanges, pipes, welds and bolts. Overlaps count as solid, and joints with a gap up to a quarter of a cell are sealed. Every body has to be a closed mesh.
+
+When a part is loaded, or the mode changes to sealed inlet or internal flow, the page tightens the box and refines the grid, up to 160 cells, until the narrowest port is about four base cells wide. Ports side by side on one flange start as inlets together; change that under **Ports**.
 
 **Sealed inlet** drives air into the inlet port from a sealed source, such as a fan, a hose or ram air, and simulates the air outside with it, so the exhaust can be followed after it leaves. **Outside air speed** makes that air flow past the part along the flow axis, independently of the source, so it bends the jet and presses it against the part. At 0, the default, the air is present but still, and only the jet sets it in motion. Under **Ports**, set each port to inlet, outlet or closed. Up to 16 inlets can blow at once, all at the inlet speed. Ports after the 32nd stay outlets. The source keeps its flow against back pressure, and a solid plate behind it stops air escaping backwards. Padding factors multiply the largest mesh extent; raise **Sides** or **Downstream** to follow a jet further. A loaded STL with at least two ports starts in this mode.
 
