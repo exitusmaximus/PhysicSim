@@ -7,7 +7,8 @@ The browser runs a D3Q19 lattice Boltzmann simulation on WebGPU. Blood compiles 
 - [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md): measured links between angle, wind speed, size, forces and wake frequency.
 - [2_5d_coupled_slice_flow_simulator_plan.md](2_5d_coupled_slice_flow_simulator_plan.md): the original plan, kept for history. The simulator is fully 3D now.
 
-## Run
+<details>
+<summary><b>Run</b></summary>
 
 Open **https://exitusmaximus.github.io/PhysicSim/** in a WebGPU browser. Nothing to install, and STL files stay on your computer.
 
@@ -26,7 +27,10 @@ Then open `http://127.0.0.1:8080/web/`. The sphere starts with air flowing aroun
 - **Space around the part** sets the room in front, behind and at the sides, in part lengths. More room leaves fewer cells across the part. If its pipes would close up, the page first refines the grid and then gives you less room than you asked for, and says so.
 - In **Full 3D**, toggle the volume, particle trails, isosurface and velocity vectors independently. Trails and 3D arrows are colored by the selected field: speed, turbulence, pressure, vortices, deflection or source. Over pressure and vortices, trails brighten where the field is strong. They are dense where speed and pressure change quickly and sparse in calm air. In the pressure view they also gather where pressure has built up; dots mark air that is standing still. Choose a translucent, wireframe or hidden mesh to see inside a pipe.
 
-## Inspect a section
+</details>
+
+<details>
+<summary><b>Inspect a section</b></summary>
 
 Choose **X section**, **Y section** or **Z section** under **View**. Each plane is perpendicular to the named STL axis. **Section position** runs from the low to the high face of the enclosure. The coordinate is measured from the low face in STL units. The arrows beside it label the horizontal and vertical axes.
 
@@ -40,7 +44,10 @@ Drag to pan and scroll to zoom. Point or tap to read speed, turbulence and relat
 
 **Turbulence** shows vorticity, the magnitude of the curl of velocity. It is not a turbulence intensity: strong steady shear along a surface can dominate the wake. A square-root color scale makes weaker rotation visible. The legend and point readings give the original values. At a refinement boundary the curl uses a centered stencil on the base grid when the fine stencil would mix cell spacings.
 
-## Adaptive refinement
+</details>
+
+<details>
+<summary><b>Adaptive refinement</b></summary>
 
 **Walls: Fine cells** uses up to 1024 blocks. Turn on **Refined blocks** to see their outlines and the active count. Each block covers up to 4 × 4 × 4 base cells with 8 × 8 × 8 fine cells. The budget limits memory usage. Pick **Coarse** to run only the base grid.
 
@@ -48,7 +55,10 @@ Every 24 base steps, WebGPU ranks blocks using distance to the STL, local veloci
 
 In adaptive mode the worker voxelizes the STL at half spacing and records which of each base cell's eight children contain fluid. Port locations stay on the base grid. The fine grid takes two half-steps per base step with `tau_fine = 0.5 + 2 × (tau_base − 0.5)`. Both levels follow the same two half-links across an interface. New blocks inherit the parent distributions, and each covered parent receives the mean over its fluid children after every step. This keeps fluid volume fixed as blocks move. Passages must still resolve on the base grid for initial port selection.
 
-## Geometry and flow
+</details>
+
+<details>
+<summary><b>Geometry and flow</b></summary>
 
 The selected STL axis maps to simulation +Z. The domain retains the original mesh scale. Padding enlarges the box and the grid rounds outward to whole cubic cells. The longest axis is adjustable from 24 to 160 cells. The panel warns when the narrowest opening has fewer than eight cells across. The other axes have a minimum of 12 cells.
 
@@ -84,7 +94,10 @@ Tested on a straight pipe, its resonance came out 2–6% below the calculated on
 
 The solver uses regularized BGK collision with Smagorinsky viscosity, which away from walls carries Reynolds numbers of a few thousand at most. The faster the air moves in cells per step, the more viscosity the grid needs to stop ripples about three cells long from growing, so wakes are sharpest at an inlet speed of about 0.06. At walls, air slides along the real direction of the STL surface with the friction of a turbulent layer at the Reynolds number you set (Werner-Wengle wall law), so smooth parts keep the flow attached as they do at road or flight speeds. At a low Reynolds number, where the grid resolves the slow layer itself, air sticks to the wall instead and separates early. The wall law cannot tell where a real layer turns turbulent or lets go early, so treat stall angles and drag as estimates. Inside ducts and cavities the wall conserves air exactly. On outer surfaces it follows the real shape through the steps of the grid instead, which can add or lose a few percent of the air the part faces. Vortices and jets clinging to walls (the Coanda effect) emerge from the flow, but walls are still stepped, so jets let go of curved walls earlier than in reality, above all when the jet is under about eight cells thick. It has bounce-back walls and open faces: the box only ends the simulation, so pressure waves pass out through it instead of echoing, and the air there drifts slowly back to the undisturbed state outside. In the outer eighth of the box next to those faces the air gets gradually thicker, which calms vortices before they leave, so judge the wake inside that margin. The outlet port of an internal flow uses a zero-gradient velocity. Speed is in cells per step, vorticity is in inverse base steps and relative pressure is `(rho - 1) / 3` in lattice units. The panel reports when the relaxation-time limits change the requested Reynolds number. Narrow passages and high speeds can reach the velocity clamp. Treat results as qualitative.
 
-## Verify and rebuild
+</details>
+
+<details>
+<summary><b>Verify and rebuild</b></summary>
 
 The project uses Blood 0.0.26 and `wasm-ld`. The command below uses the local Homebrew linker path unless `BLOOD_WASM_LD` is set. Run it from the repository root.
 
@@ -111,6 +124,11 @@ sh -ec '
 
 The browser reads all eight shader modules directly from `dist/flow_sim.wasm`. The files under `dist/wgsl/` are inspectable copies. The native runner exercises the uniform Blood CPU reference solver on both the sphere and Venturi pipe. The adaptive solver runs on WebGPU.
 
-## License
+</details>
+
+<details>
+<summary><b>License</b></summary>
 
 [MIT](LICENSE)
+
+</details>
