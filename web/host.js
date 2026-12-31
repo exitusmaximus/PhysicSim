@@ -80,7 +80,7 @@ function geometryWorker() {
 }
 
 let device, ctx, format, canvas, color, depth, worker, scene, config;
-let playing = true, dirty = true, stopped = false, camera, slice, cursor, isoBefore = null, turning = false, turnAgain = false;
+let playing = true, dirty = true, stopped = false, camera, slice, cursor, turning = false, turnAgain = false;
 const pipes = {};
 const blend = { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" };
 const premultiplied = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
@@ -797,13 +797,6 @@ async function boot() {
   for (const id of turns) $(id).oninput = turnPart;
   $("wind").oninput = e => { $("windVal").value = (+e.target.value).toFixed(3); };
   $("display").oninput = e => {
-    // Vortices read best as surfaces, so show those until another field is chosen.
-    if (e.target.id === "field") {
-      const vortices = $("field").value === "3";
-      if (vortices) isoBefore ??= $("iso").checked;
-      if (vortices || isoBefore != null) $("iso").checked = vortices || isoBefore;
-      if (!vortices) isoBefore = null;
-    }
     $("opacity").disabled = !$("volume").checked;
     $("threshold").disabled = !$("iso").checked;
     if (e.target.id === "field") $("threshold").value = [0.38, 0.35, 0.6, 0.45, 0.6][+$("field").value];

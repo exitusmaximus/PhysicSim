@@ -33,7 +33,7 @@ Drag to pan and scroll to zoom. Point or tap to read speed, vorticity magnitude 
 
 **Pressure** uses blue for negative values, pale gray for zero and orange to red for positive values. In 3D, near-zero pressure becomes transparent and can look dark against the background. The section shows the color directly. Pressure changes can occur without rotation.
 
-**Vortices** shows where air really rotates, using the Q criterion, which leaves out the shear along walls. It is scaled to equal the vorticity of air turning like a solid body. Choosing it also turns on the isosurface, which draws each vortex as a tube; its slider sets how strong a vortex must be to show.
+**Vortices** shows where air really rotates, using the Q criterion, which leaves out the shear along walls. It is scaled to equal the vorticity of air turning like a solid body. Turn on **Isosurface** to draw each vortex as a tube; its slider sets how strong a vortex must be to show.
 
 **Deflection** shows where the part pushes air off its path. The color gives the direction (orange up, blue-violet down, green sideways, along the chosen up axis) and gets stronger with the sideways speed. The particle trails gather there too. If the flow itself runs along the up axis, another axis is used, and the legend names it. In a duct, everything that runs across the source direction counts as deflected.
 
