@@ -165,7 +165,7 @@ fn collide(fi: array<f32, 19>, tau: f32) -> State {
   if (!valid) { rho = 1.0; momentum = vec3<f32>(0.0); }
   let u = velocities(rho, momentum);
   var state: State;
-  state.hydro = vec4<f32>(u, clamp(rho, 0.5, 1.5));
+  state.hydro = vec4<f32>(u, clamp(rho, 0.5, 2.0));
   var diag = vec3<f32>(0.0);
   var shear = vec3<f32>(0.0);
   for (var q = 0u; q < 19u; q++) {
@@ -217,7 +217,7 @@ fn open_air(p: vec3<u32>, before: vec4<f32>, inside: vec4<f32>) -> vec4<f32> {
   let entering = speed - push + 2.0 * ease * gap;
   let through = 0.5 * (leaving + entering);
   let along = select(inside.xyz, far, through < 0.0);
-  return vec4<f32>(along + n * (through - dot(along, n)), clamp(1.0 + 0.5 * (leaving - entering) / sound, 0.5, 1.5));
+  return vec4<f32>(along + n * (through - dot(along, n)), clamp(1.0 + 0.5 * (leaving - entering) / sound, 0.5, 2.0));
 }
 
 // Thicker air in front of the open faces calms vortices there, which the faces would
@@ -242,6 +242,7 @@ fn boundary(p: vec3<u32>, i: u32, ct: u32) {
   var density = 1.0;
   if (ct == 1u) { v = vec3<f32>(0.0); }
   // A fan delivers its flow against back pressure: take the pressure of the air it pushes.
+  // It pushes a fixed amount of air, which moves slower when squeezed. A speaker (2) fixes the speed.
   let driven = ct == 2u && params.driven != 0u;
   let face = ct == 4u || (ct == 2u && !driven);
   if (ct == 3u || face || driven) {
@@ -263,7 +264,10 @@ fn boundary(p: vec3<u32>, i: u32, ct: u32) {
       rho += f;
       momentum += vec3<f32>(direction(q)) * f;
     }
-    if (driven) { density = clamp(rho, 0.5, 1.5); }
+    if (driven) {
+      density = clamp(rho, 0.5, 2.0);
+      if (params.driven == 1u) { v /= density; }
+    }
     else {
       v = velocities(max(rho, 0.2), momentum);
       if (face) {
@@ -587,5 +591,5 @@ fn restrict_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     rho += mean;
     momentum += vec3<f32>(direction(q)) * mean;
   }
-  moments[i] = vec4<f32>(velocities(rho, momentum), clamp(rho, 0.5, 1.5));
+  moments[i] = vec4<f32>(velocities(rho, momentum), clamp(rho, 0.5, 2.0));
 }

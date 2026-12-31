@@ -68,7 +68,7 @@ fn measure(@builtin(global_invocation_id) id: vec3<u32>) {
     let here = moments[meter_cells[k]];
     let wet = countOneBits((cell_type[meter_cells[k]] >> 3u) & 255u);
     let share = select(f32(wet) / 8.0, 1.0, wet == 0u);
-    sum += share * vec3<f32>(dot(here.xyz, vec3<f32>(m.nx, m.ny, m.nz)), (here.w - 1.0) / 3.0, 1.0);
+    sum += share * vec3<f32>(here.w * dot(here.xyz, vec3<f32>(m.nx, m.ny, m.nz)), (here.w - 1.0) / 3.0, 1.0);
   }
   let frame = params.step_idx / u32(params.particle_dt);
   record[(frame % 256u) * arrayLength(&meters) + id.x] = sum.xy / max(sum.z, 0.125);

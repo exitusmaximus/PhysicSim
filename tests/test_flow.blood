@@ -123,7 +123,7 @@ test "a fan delivers its full flow through a narrow throat" {
         for _ in 0..600 { lbm_step_once(mut f, params) }
         let asked: f32 = 0.0
         for i in 0..f.cell_type.len() {
-            if f.cell_type[i] == CELL_INLET { asked += params.u_inlet * f.rho[i] }
+            if f.cell_type[i] == CELL_INLET { asked += params.u_inlet }
         }
         let given = f.slice_flux_z(dims.nz / 2)
         assert (given / asked - 1.0).abs() < 0.05

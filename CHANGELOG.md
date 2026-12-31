@@ -2,6 +2,16 @@
 
 Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
 
+## 0.11.0 · 2026-12-31
+
+Engine speed that behaves like an engine.
+
+- Each pulse carries one cylinder of gas, set by the new Cylinder size. Higher rpm makes the gas move faster until the pipes are full. Before, every pulse had the same strength, so higher rpm pushed in less gas.
+- Port curves for engines cover a fixed 80 ms, so pulses visibly close up with rpm.
+- Inlets deliver a fixed amount of air against back pressure instead of a fixed speed. Push and pull still fixes the speed.
+- Pressures up to twice the outside density, instead of 1.5 times.
+- The color scale fits pulses better.
+
 ## 0.10.0 · 2026-12-31
 
 Parts made of several bodies.

@@ -95,7 +95,7 @@ Blocks of 4³ base cells become 8³ fine cells, up to 1024 blocks, chosen again 
 
 ### Inlets and pulses
 
-`signal` in `host.js` gives each inlet's strength, and `drive` writes it to the shader once per frame (3 steps). An inlet cell holds its speed and copies the density of the air beside it, so at zero speed it reflects sound like a shut valve. The CPU solver only knows one steady inlet direction.
+`signal` in `host.js` gives each inlet's strength, and `drive` writes it to the shader once per frame (3 steps). An inlet cell copies the density of the air beside it and holds its mass flow (`driven` 1), or in push and pull its speed (`driven` 2). Holding the speed of a strong pulse instead feeds in more air the more it is squeezed, and the pressure ran into its limit. Either way, at zero speed it reflects sound like a shut valve. The CPU solver only knows one steady inlet direction.
 
 A step lasts `0.57735 × cell size / speed of sound`. This fixes real time, so real speeds follow from the inlet speed: 0.1 is 17% of the speed of sound.
 
@@ -112,6 +112,15 @@ Without refinement the pipe rang about 14% slow and died out faster. The calcula
 Each inlet's speed is trimmed, by −20% to +60%, for the way the grid rounds its opening: identical pipes six cells wide otherwise got up to 12% different air, and thin walls, which are thickened to 1.44 cells, take a third of a narrow bore. Port areas come from the mesh itself (`measure_hole`), not from cells. On such pipes the outflow reads about 7% below the inflow.
 
 Outlets are metered two cells inside the mouth: air flowing back in reaches the mouth from all sides, so a meter there misses part of it.
+
+For engines `setPulseSpeed` sets the peak speed so that a pulse carries one cylinder of gas, up to 0.42 cells per step at the inlet cells (`MAX_DRIVE`). At 0.6 the density hit its limit of 2. The 4-into-1 exhaust with 250 cm³ cylinders at 500 °C, pulse length 100%:
+
+| Engine speed | Peak inlet speed | Outflow over a cycle, cells/step | Highest pressure at an inlet, lattice units |
+|---|---|---|---|
+| 3000 rpm | 85 m/s | −0.015 to 0.079: stops and reverses between pulses | 0.05 |
+| 9000 rpm | 255 m/s | 0.014 to 0.154: pulses overlap, never stops | 0.33 |
+
+The 3000 rpm row was measured before the inlets held mass flow, which matters little at that pressure. At 9000 rpm, after two cycles, the outflow was 8% below the inflow.
 
 ### Parts made of several bodies
 

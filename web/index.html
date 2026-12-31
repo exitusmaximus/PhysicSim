@@ -217,6 +217,7 @@
           <div class="scroll"><table id="sequence"></table></div>
           <label class="row"><span id="rateLabel"></span><input type="number" id="rate" min="0.1" max="100000" step="any" required></label>
           <div class="range"><div class="row"><label for="width">Pulse length</label><output id="widthVal" for="width">100%</output></div><input id="width" type="range" min="0.2" max="2" step="0.05" value="1" title="How long each pulse lasts, against its share of the cycle. Above 100% it runs on into the next step"></div>
+          <label class="row" id="cylinderRow">Cylinder size · cm³<input type="number" id="cylinder" min="1" max="5000" step="any" required title="Each pulse pushes out this much air, drawn in at 20 °C and expanded to the gas temperature. The faster the engine, the faster it has to leave"></label>
           <label class="row">Gas temperature · °C<input type="number" id="celsius" min="-50" max="1200" step="any" required title="Sets the speed of sound, and with it how pulses travel and resonate"></label>
           <div class="muted" id="cycleNote"></div>
           <div id="cycleWarning" hidden></div>

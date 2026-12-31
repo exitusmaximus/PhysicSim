@@ -15,3 +15,9 @@ near(signal(row(1, 0, 0, 0), 1, 2, false), 1);      // twice as long peaks at th
 near(signal(row(1), 7.3, 1, false), 1);             // never shut
 near(signal(row(1), 0.25, 1, true), 1);             // a pure tone pushes, then pulls
 near(signal(row(1), 0.75, 1, true), -1);
+
+// Half a liter through a 1000 mm² port in 10 ms is 50 m/s on average and π/2 times that at the peak.
+const pulseSpeed = Function("return " + source.match(/const pulseSpeed = (.*);/)[1])();
+near(pulseSpeed(500, 20, 1000, 0.01), 25 * Math.PI);
+near(pulseSpeed(500, 20, 1000, 0.005), 50 * Math.PI);        // twice the engine speed, twice the air speed
+near(pulseSpeed(500, 313.15, 1000, 0.01), 50 * Math.PI);     // twice as hot, twice the volume

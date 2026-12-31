@@ -71,7 +71,7 @@ pub fn lbm_step_once(mut f: LbmField, params: LbmParams) needs { GpuDispatch } {
                     let through = 0.5 * (leaving + entering)
                     let along = if through < 0.0 { far } else { inside }
                     let v = Vec3.add(along, Vec3.scale(out, through - Vec3.dot(along, out)))
-                    let density = std.f32.clamp(1.0 + 0.5 * (leaving - entering) / sound, 0.5, 1.5)
+                    let density = std.f32.clamp(1.0 + 0.5 * (leaving - entering) / sound, 0.5, 2.0)
                     f.rho[idx] = density
                     f.u[idx] = v.x
                     f.v[idx] = v.y
@@ -95,15 +95,16 @@ pub fn lbm_step_once(mut f: LbmField, params: LbmParams) needs { GpuDispatch } {
                         let r: f32 = 0.0
                         for k in 0..D3Q19_Q { r += f.f_src[k * n + nb] }
                         // A driven source holds its flow against the pressure of the air it pushes.
-                        density = std.f32.clamp(r, 0.5, 1.5)
+                        density = std.f32.clamp(r, 0.5, 2.0)
                         break
                     }
                     f.rho[idx] = density
-                    f.u[idx] = ivx
-                    f.v[idx] = ivy
-                    f.w[idx] = ivz
+                    let (ux, uy, uz) = (ivx / density, ivy / density, ivz / density)
+                    f.u[idx] = ux
+                    f.v[idx] = uy
+                    f.w[idx] = uz
                     for q in 0..D3Q19_Q {
-                        f.f_dst[q * n + idx] = lbm_eq(q, density, ivx, ivy, ivz)
+                        f.f_dst[q * n + idx] = lbm_eq(q, density, ux, uy, uz)
                     }
                     continue
                 }
@@ -277,7 +278,7 @@ pub fn lbm_step_once(mut f: LbmField, params: LbmParams) needs { GpuDispatch } {
                 }
                 if valid { f.f_dst[idx] += residual }
 
-                f.rho[idx] = std.f32.clamp(rho, 0.5, 1.5)
+                f.rho[idx] = std.f32.clamp(rho, 0.5, 2.0)
                 f.u[idx] = ux
                 f.v[idx] = uy
                 f.w[idx] = uz

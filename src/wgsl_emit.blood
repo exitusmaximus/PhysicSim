@@ -214,7 +214,7 @@ pub fn emit_lbm_step_wgsl(ir: LbmShaderIr) -> str fails { SimError } {
           if (!valid) { rho = 1.0; momentum = vec3<f32>(0.0); }
           let u = velocities(rho, momentum);
           var state: State;
-          state.hydro = vec4<f32>(u, clamp(rho, 0.5, 1.5));
+          state.hydro = vec4<f32>(u, clamp(rho, 0.5, 2.0));
           var diag = vec3<f32>(0.0);
           var shear = vec3<f32>(0.0);
           for (var q = 0u; q < 19u; q++) {
@@ -266,7 +266,7 @@ pub fn emit_lbm_step_wgsl(ir: LbmShaderIr) -> str fails { SimError } {
           let entering = speed - push + 2.0 * ease * gap;
           let through = 0.5 * (leaving + entering);
           let along = select(inside.xyz, far, through < 0.0);
-          return vec4<f32>(along + n * (through - dot(along, n)), clamp(1.0 + 0.5 * (leaving - entering) / sound, 0.5, 1.5));
+          return vec4<f32>(along + n * (through - dot(along, n)), clamp(1.0 + 0.5 * (leaving - entering) / sound, 0.5, 2.0));
         }
 
         // Thicker air in front of the open faces calms vortices there, which the faces would
@@ -291,6 +291,7 @@ pub fn emit_lbm_step_wgsl(ir: LbmShaderIr) -> str fails { SimError } {
           var density = 1.0;
           if (ct == 1u) { v = vec3<f32>(0.0); }
           // A fan delivers its flow against back pressure: take the pressure of the air it pushes.
+          // It pushes a fixed amount of air, which moves slower when squeezed. A speaker (2) fixes the speed.
           let driven = ct == 2u && params.driven != 0u;
           let face = ct == 4u || (ct == 2u && !driven);
           if (ct == 3u || face || driven) {
@@ -312,7 +313,10 @@ pub fn emit_lbm_step_wgsl(ir: LbmShaderIr) -> str fails { SimError } {
               rho += f;
               momentum += vec3<f32>(direction(q)) * f;
             }
-            if (driven) { density = clamp(rho, 0.5, 1.5); }
+            if (driven) {
+              density = clamp(rho, 0.5, 2.0);
+              if (params.driven == 1u) { v /= density; }
+            }
             else {
               v = velocities(max(rho, 0.2), momentum);
               if (face) {
@@ -636,7 +640,7 @@ pub fn emit_lbm_step_wgsl(ir: LbmShaderIr) -> str fails { SimError } {
             rho += mean;
             momentum += vec3<f32>(direction(q)) * mean;
           }
-          moments[i] = vec4<f32>(velocities(rho, momentum), clamp(rho, 0.5, 1.5));
+          moments[i] = vec4<f32>(velocities(rho, momentum), clamp(rho, 0.5, 2.0));
         }
         """)
     out.push("\n")
@@ -672,7 +676,7 @@ pub fn emit_vorticity_wgsl(ir: LbmShaderIr) -> str fails { SimError } {
             let here = moments[meter_cells[k]];
             let wet = countOneBits((cell_type[meter_cells[k]] >> 3u) & 255u);
             let share = select(f32(wet) / 8.0, 1.0, wet == 0u);
-            sum += share * vec3<f32>(dot(here.xyz, vec3<f32>(m.nx, m.ny, m.nz)), (here.w - 1.0) / 3.0, 1.0);
+            sum += share * vec3<f32>(here.w * dot(here.xyz, vec3<f32>(m.nx, m.ny, m.nz)), (here.w - 1.0) / 3.0, 1.0);
           }
           let frame = params.step_idx / u32(params.particle_dt);
           record[(frame % 256u) * arrayLength(&meters) + id.x] = sum.xy / max(sum.z, 0.125);
