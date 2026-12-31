@@ -188,7 +188,7 @@
             <div id="roles" hidden></div>
           </details>
           <div class="range" id="inletRow"><label class="row"><span id="speedLabel"></span><input type="number" id="speed" min="21" max="1070" step="any" required title="The speed of the air. Sound is 1236 km/h at 20 °C, and above about 430 km/h results get rough"></label><input id="inlet" type="range" min="0.0098" max="0.5" step="any" value="0.06" aria-labelledby="speedLabel"></div>
-          <div class="muted" id="airNote"></div>
+          <div class="row" id="shownRow" title="The flow is calculated live, so it plays in slow motion, like a high-speed camera recording. This is how fast the air passes the part in the picture. It rises and falls with the air speed"><span>On screen, in slow motion</span><output id="shownVal"></output></div>
           <div class="range" id="windRow"><div class="row"><label for="wind">Wind outside</label><output id="windVal" for="wind"></output></div><input id="wind" type="range" min="0" max="0.1" step="0.005" value="0" title="Air flowing past the part. 0 is still air"></div>
           <label class="row" id="axisRow">Wind along<select id="axis"><option value="0">+X</option><option value="3">−X</option><option value="1">+Y</option><option value="4">−Y</option><option value="2" selected>+Z</option><option value="5">−Z</option></select></label>
           <div id="effective" hidden></div>

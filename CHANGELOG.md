@@ -2,6 +2,11 @@
 
 Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
 
+## 0.14.1 · 2026-12-31
+
+- **On screen, in slow motion** gives the speed of the air in the picture in km/h, next to Air speed. It replaces the fraction of the real speed.
+- The built-in sphere, pipe and cylinder count as about 10 cm wide instead of 1 mm, so their speeds, rotation and pulse timing make sense.
+
 ## 0.14.0 · 2026-12-31
 
 One air speed, and wind from either side.

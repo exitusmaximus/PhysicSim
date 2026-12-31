@@ -367,6 +367,8 @@ function upload(data) {
     const real = ports[PORT * m.id + 8] / Math.max(...m.normal.map(Math.abs));
     m.gain = 1;
     m.trim = Math.max(0.8, Math.min(1.6, real / m.area)) || 1;
+    // From here on in mm².
+    m.area *= mm(data.config) ** 2;
     if (m.slot >= 0) sim[31 + 4 * m.slot] = speed * m.trim;
   }
   const meterData = new Float32Array(5 * Math.max(1, meters.length)), meterInts = new Uint32Array(meterData.buffer);
@@ -583,11 +585,14 @@ function sectionView(section, aspect) {
   $("plane").textContent = section + " = " + +at.toPrecision(4) + " STL units  ·  " + names[right] + " →  " + names[up] + " ↑";
 }
 
+// Millimeters in a unit of length. STL files carry none, and CAD programs write millimeters. The built-in
+// shapes are about one unit across and count as 10 cm, which also suits the Reynolds number they start with.
+const mm = c => ["0", "1", "2"].includes(c.preset) ? 100 : 1;
+
 // Factors from lattice units to m/s, Pa and 1/s. Sound crosses 0.577 cells per step, which fixes them all.
-// STL files carry no unit. CAD programs write millimeters.
 function realScale() {
   const speed = soundSpeed() / 0.57735;
-  return { inlet: scene.info[14] * speed, speed, pressure: airDensity() * speed * speed, curl: speed / (scene.info[3] / 1000) };
+  return { inlet: scene.info[14] * speed, speed, pressure: airDensity() * speed * speed, curl: speed / (scene.info[3] * mm(config) / 1000) };
 }
 
 function updateView() {
@@ -822,8 +827,7 @@ const soundSpeed = () => Math.sqrt(1.4 * 287 * (celsius() + 273.15));
 const airDensity = () => 101325 / (287 * (celsius() + 273.15));
 const cycleDegrees = () => sequence.kind === 4 ? 720 : 360;
 const cyclesPerSecond = () => sequence.kind ? sequence.rate / 60 / (sequence.kind / 2) : sequence.rate;
-// STL files carry no unit. CAD programs write millimeters.
-const cycleSteps = () => soundSpeed() / (0.57735 * scene.info[3] / 1000 * cyclesPerSecond());
+const cycleSteps = () => soundSpeed() / (0.57735 * scene.info[3] * mm(config) / 1000 * cyclesPerSecond());
 
 const VALVE = 0.4653;
 // Peak speed in m/s that pushes one cylinder of gas out in one pulse. The gas was drawn in at 20 °C and has expanded.
@@ -1229,7 +1233,7 @@ function showSpeed(s) {
   const speed = loop?.done ? 10 ** $("speedSlide").value : live;
   if (!loop?.done && live) $("speedSlide").value = Math.log10(live);
   $("speedVal").value = !speed ? "" : digits(speed * sequence.rate).toLocaleString() + (sequence.kind ? " rpm" : " Hz") +
-    (speed > 0.995 ? " · real speed" : " · 1/" + digits(1 / speed).toLocaleString() + " speed");
+    (speed > 0.995 ? " · real speed" : " · slow motion");
   if (!loop) return;
   const cycle = live ? 1 / rate / live : 0, passed = s.cycle - loop.from;
   if (loop.done) {
@@ -1274,12 +1278,11 @@ function showInlet() {
   $("speed").value = kmh(+$("inlet").value);
 }
 
-// What the picture shows, in the terms of the real flow.
+// How fast the air moves past the part in the picture. It follows the slider, since the slow motion stays the same.
 function showAir(s) {
-  if (loop || !pace.speed || pace.scene !== s) return;
-  const h = s.info[3] / 1000, slower = soundSpeed() / (0.57735 * h * pace.speed);
-  const size = Math.max(...[4, 5, 6].map(i => s.info[i + 3] - s.info[i]));
-  $("airNote").textContent = "Shown at 1/" + (+slower.toPrecision(2)).toLocaleString() + " of the real speed, for a part " + +size.toPrecision(2) + " mm long.";
+  if (!pace.speed || pace.scene !== s) return;
+  const slower = soundSpeed() / (0.57735 * s.info[3] * mm(config) / 1000 * pace.speed);
+  $("shownVal").value = +(kmh(s.info[14]) / slower).toPrecision(2) + " km/h";
 }
 
 function clearReading() {
@@ -1318,7 +1321,7 @@ function showSettings(live) {
   showWind();
   $("windRow").hidden = config.mode !== 2;
   $("axisRow").hidden = config.mode === 1 || config.mode === 2 && !config.wind;
-  $("inletRow").hidden = $("airNote").hidden = pulsing();
+  $("inletRow").hidden = $("shownRow").hidden = pulsing();
   $("speedLabel").textContent = config.mode ? "Air speed at the inlet · km/h" : "Air speed · km/h";
   $("pair").hidden = config.mode === 2;
   $("roles").hidden = $("driveRow").hidden = config.mode !== 2;
