@@ -1232,8 +1232,9 @@ function showSpeed(s) {
   const live = pace.scene === s ? pace.speed / (rate * cycleSteps()) : 0;
   const speed = loop?.done ? 10 ** $("speedSlide").value : live;
   if (!loop?.done && live) $("speedSlide").value = Math.log10(live);
-  $("speedVal").value = !speed ? "" : digits(speed * sequence.rate).toLocaleString() + (sequence.kind ? " rpm" : " Hz") +
-    (speed > 0.995 ? " · real speed" : " · slow motion");
+  const unit = sequence.kind ? " rpm" : " Hz";
+  $("speedVal").textContent = "Simulated at " + sequence.rate.toLocaleString() + unit + ", displayed at " +
+    (!speed ? "…" : speed > 0.995 ? "the real speed" : digits(speed * sequence.rate).toLocaleString() + unit);
   if (!loop) return;
   const cycle = live ? 1 / rate / live : 0, passed = s.cycle - loop.from;
   if (loop.done) {
@@ -1282,7 +1283,7 @@ function showInlet() {
 function showAir(s) {
   if (!pace.speed || pace.scene !== s) return;
   const slower = soundSpeed() / (0.57735 * s.info[3] * mm(config) / 1000 * pace.speed);
-  $("shownVal").value = +(kmh(s.info[14]) / slower).toPrecision(2) + " km/h";
+  $("shownRow").textContent = "Simulated at " + kmh(s.info[14]) + " km/h, displayed at " + +(kmh(s.info[14]) / slower).toPrecision(2) + " km/h";
 }
 
 function clearReading() {

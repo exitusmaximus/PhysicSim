@@ -2,6 +2,12 @@
 
 Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
 
+## 0.14.2 · 2026-12-31
+
+- Coarse walls follow the same wall friction as fine ones. Before, air stuck to every coarse wall, which made wakes about 35% too wide.
+- The panel says "Simulated at 128 km/h, displayed at 1.1 km/h", and the same in rpm or Hz for pulses.
+- Accuracy and speed moved into the Air box.
+
 ## 0.14.1 · 2026-12-31
 
 - **On screen, in slow motion** gives the speed of the air in the picture in km/h, next to Air speed. It replaces the fraction of the real speed.

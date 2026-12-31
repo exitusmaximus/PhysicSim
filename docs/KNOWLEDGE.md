@@ -87,6 +87,8 @@ Air slides along the real STL surface with the friction of the Werner-Wengle wal
 - In sheltered cells the wall conserves air exactly. An earlier version lost 45% of the air in a pipe bend.
 - On outer surfaces a few percent of the faced air can leak.
 - A cell that is mostly wall can hold a small pocket of air in the refined grid. It must carry the "inside" mark when its surface faces air inside a duct. Without it, pockets along a pipe bend used the outdoor rule and reached six times the inlet speed. Internal mode marks every wall, so check Sealed inlet with refinement on.
+- Coarse walls need the surface direction too (`sim_copy_cell_type`). Until 0.14.1 they went without, so air stuck to them. Area of slow air (under 70% of the wind) half a length behind the cylinder at 128 km/h, over the frontal area: 1.05 with 160 cells and fine walls, 1.08 with 96 and fine walls, 0.89 with coarse walls at either size, 1.42 with the old coarse walls.
+- The view cannot change the flow: with and without turning the camera, air and trails are identical bit for bit at the same step. Only the number of steps per second changes, by about 6%.
 - The floor `tau = 0.503` prevents pressure stripes along stepped walls.
 
 ### Refinement
@@ -107,7 +109,7 @@ Checks with one pulse into air at rest, 20 °C, measured from the zero crossings
 | Same | 5 mm | 199 Hz | 205–207 Hz |
 | Box of 7.3 L with a port 55 mm wide, 110 mm long | 6.3 mm | 72 Hz | about 79 Hz |
 
-Without refinement the pipe rang about 14% slow and died out faster. The calculated values include the usual end corrections, which are estimates for the box.
+Without refinement the pipe rang about 14% slow and died out faster (measured before coarse walls got their wall friction in 0.14.2). The calculated values include the usual end corrections, which are estimates for the box.
 
 Each inlet's speed is trimmed, by −20% to +60%, for the way the grid rounds its opening: identical pipes six cells wide otherwise got up to 12% different air, and thin walls, which are thickened to 1.44 cells, take a third of a narrow bore. Port areas come from the mesh itself (`measure_hole`), not from cells. On such pipes the outflow reads about 7% below the inflow.
 

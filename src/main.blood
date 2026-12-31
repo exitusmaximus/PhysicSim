@@ -499,10 +499,23 @@ pub fn sim_copy_inlet_cells(handle: u64, mut out: [u32]) -> i32 {
     rc
 }
 
+// The same bits as sim_copy_amr_cells for a run on the base grid alone. Without the direction of
+// the surface, air would stick to every wall instead of following the wall law.
 @export("sim_copy_cell_type")
 pub fn sim_copy_cell_type(handle: u64, mut out: [u32]) -> i32 {
     let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
-    let rc = copy_u32_slice(st.field.cell_type, mut out)
+    let n = st.field.cell_type.len()
+    let rc: i32 = if out.len() < n {
+        -2
+    } else {
+        for i in 0..n {
+            let ct = st.field.cell_type[i]
+            out[i] = if ct >= CELL_INLET { ct + 255 * 8 }
+                else if ct == CELL_SOLID { 4096 * st.field.wall[i] + ct }
+                else { 4096 * st.field.wall[i] + 255 * 8 }
+        }
+        n.to_i32()
+    }
     let _ = std.hot.try_box_put(handle, move st)
     rc
 }

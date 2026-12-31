@@ -36,11 +36,17 @@ test "adaptive cells preserve the domain, port reservoirs and subcell wall geome
         assert sim_get_domain_info(h, mut info) == 20
         assert info[3] == pitch
         let cut: u64 = 0
+        let sloped: u64 = 0
         for i in 0..n {
             let mask = (cells[i] / 8) % 256
+            // A coarse run needs the direction of the walls as well, or air sticks to them.
+            if base[i] % 8 == CELL_FLUID && base[i] / 4096 != 0 {
+                assert base[i] / 4096 == cells[i] / 4096
+                sloped += 1
+            }
             assert mom[4 * i + 3] == 1.0
-            if base[i] >= CELL_INLET {
-                assert cells[i] % 8 == base[i] && mask == 255
+            if base[i] % 8 >= CELL_INLET {
+                assert cells[i] % 8 == base[i] % 8 && mask == 255
             } else if mask == 0 {
                 assert cells[i] % 4096 == CELL_SOLID
             } else if mask < 255 {
@@ -49,6 +55,7 @@ test "adaptive cells preserve the domain, port reservoirs and subcell wall geome
             }
         }
         assert cut > 12
+        assert sloped > 12
         assert sim_free(h) == 0
     }
 }
