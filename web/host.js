@@ -426,7 +426,8 @@ function realScale() {
   if (!(kmh > 0) || !$("real").validity.valid) return null;
   const u = scene.info[14], back = config.mode ? Math.max(0, scene.back ?? 0) : 0;
   const speed = kmh / 3.6 / (scene.wind || Math.sqrt(u * u + 2 * back));
-  return { inlet: u * speed, speed, pressure: 1.2 * speed * speed };
+  // STL files carry no unit. CAD programs write millimeters.
+  return { inlet: u * speed, speed, pressure: 1.2 * speed * speed, curl: speed / (scene.info[3] / 1000) };
 }
 
 function updateView() {
@@ -460,7 +461,7 @@ function updateView() {
 
   const min = field === 2 ? -max : 0;
   const real = realScale();
-  const unit = real ? [real.speed, 1, real.pressure, 1, real.speed][field] : 1;
+  const unit = real ? [real.speed, real.curl, real.pressure, real.curl, real.speed][field] : 1;
   // Every field but speed has a root scale, on both sides of zero for pressure.
   const value = t => {
     const x = min ? 2 * t - 1 : t;
@@ -472,8 +473,9 @@ function updateView() {
     : config.mode
     ? "Ram pressure " + Math.round(0.6 * (+$("real").value / 3.6) ** 2) + " Pa pushes air in at " + +(real.inlet * 3.6).toPrecision(2) + " km/h"
     : "Wind speed around the part";
-  $("quantity").textContent = [real ? "Speed · m/s" : "Speed · cells/step", "Vorticity · 1/step · √ scale",
-    (real ? "Relative pressure · Pa" : "Relative pressure · lattice units") + " · √ scale", "Vortex strength · 1/step · √ scale"][field];
+  if (real) $("realNote").textContent += ". Converts the numbers; the flow picture stays the same.";
+  $("quantity").textContent = [real ? "Speed · m/s" : "Speed · cells/step", "Vorticity · 1/" + (real ? "s" : "step") + " · √ scale",
+    (real ? "Relative pressure · Pa" : "Relative pressure · lattice units") + " · √ scale", "Vortex strength · 1/" + (real ? "s" : "step") + " · √ scale"][field];
   $("low").textContent = value(0);
   $("mid").textContent = value(0.5);
   $("high").textContent = value(1);
@@ -599,7 +601,7 @@ function frame() {
             "Speed    " + number(speed * (real?.speed ?? 1)) + (real ? " m/s" : "") + (field === 4
               ? "\nDeflected" + number(curl * (real?.speed ?? 1)) + (real ? " m/s" : "") +
                 "\nAlong +" + axes[config.axis][liftAxis()] + " " + number(pressure * (real?.speed ?? 1)) + (real ? " m/s" : "")
-              : (field === 3 ? "\nVortex   " : "\nVorticity") + number(curl) +
+              : (field === 3 ? "\nVortex   " : "\nVorticity") + number(curl * (real?.curl ?? 1)) + (real ? " 1/s" : "") +
                 "\nPressure " + number(pressure * (real?.pressure ?? 1)) + (real ? " Pa" : ""));
         }
       }).catch(err => { if (scene === s && !stopped) fail(err); });

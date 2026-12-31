@@ -199,7 +199,7 @@
             <label>Field<select id="field"><option value="0">Speed</option><option value="1">Vorticity</option><option value="2">Pressure</option><option value="3">Vortices</option><option value="4">Deflection</option></select></label>
           </div>
           <label class="row">Up axis<select id="vertical" title="The STL axis that points up on screen"><option>X</option><option>Y</option><option selected>Z</option></select></label>
-          <label class="row">Real air speed · km/h<input type="number" id="real" min="1" max="400" step="any" placeholder="off" title="Shows speed in m/s and pressure in Pa for air at 1.2 kg/m³"></label>
+          <label class="row">Real air speed · km/h<input type="number" id="real" min="1" max="400" step="any" placeholder="off" title="Shows speed in m/s, pressure in Pa and rotation in 1/s for air at 1.2 kg/m³. Rotation assumes an STL in millimeters."></label>
           <div class="muted" id="realNote" hidden></div>
           <div class="range" id="positionRow" hidden>
             <div class="row"><label for="position">Section position</label><output id="positionVal" for="position">50%</output></div>
