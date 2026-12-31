@@ -86,3 +86,7 @@ sh -ec '
 ```
 
 The browser reads all eight shader modules directly from `dist/flow_sim.wasm`. The files under `dist/wgsl/` are inspectable copies. The native runner exercises the uniform Blood CPU reference solver on both the sphere and Venturi pipe. The adaptive solver runs on WebGPU.
+
+## License
+
+[MIT](LICENSE)
