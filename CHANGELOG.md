@@ -2,6 +2,10 @@
 
 Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
 
+## 0.16.1 · 2026-12-31
+
+- Fixed: recording could freeze the graphics of the whole browser, because 0.16.0 gave the graphics card work faster than it could finish.
+
 ## 0.16.0 · 2026-12-31
 
 - Trails show moving air only. Air slower than about 2% of the set speed shows nothing, instead of dots.

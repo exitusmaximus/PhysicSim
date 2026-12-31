@@ -728,10 +728,14 @@ function draw(s, enc) {
   rp.end();
 }
 
+// Pictures the graphics card has not finished. A recording draws nothing, so the screen does not hold it back
+// and the queue would grow until everything freezes. Firefox reports late, so a limit of two is too slow there.
+let unfinished = 0;
+
 function frame() {
   if (stopped) return;
   const s = scene;
-  if (s && (playing || dirty)) {
+  if (s && (playing || dirty) && unfinished < 8) {
     const field = +$("field").value;
     if (loop?.done) replayLoop(s);
     if (running()) {
@@ -774,6 +778,8 @@ function frame() {
     // A new window size clears it.
     if (!recording || color !== size) draw(s, enc);
     device.queue.submit([enc.finish()]);
+    unfinished++;
+    device.queue.onSubmittedWorkDone().then(() => unfinished--, () => {});
     if (readRecord) readMeters(s, s.step / SUBSTEPS - 1);
     if (readCount || sample || readInlet) {
       s.stats.mapAsync(GPUMapMode.READ).then(() => {
