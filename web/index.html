@@ -208,6 +208,9 @@
             </details>
             <div class="muted" id="cycleNote"></div>
             <div id="cycleWarning" hidden></div>
+            <div class="range"><div class="row"><label for="speedSlide">Shown at</label><output id="speedVal" for="speedSlide"></output></div><input id="speedSlide" type="range" min="-6" max="0" step="any" value="-6" disabled title="How fast the picture moves, up to the real speed. A live run always goes as fast as this computer can. Record it to change the speed"></div>
+            <div class="row"><label for="loopTime">Animation · s</label><input type="number" id="loopTime" min="0.01" max="60" step="any" value="2" required><button id="record" type="button">Record</button></div>
+            <div class="muted" id="loopNote"></div>
           </section>
         </fieldset>
         <section>

@@ -2,6 +2,14 @@
 
 Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
 
+## 0.13.0 · 2026-12-31
+
+Faster, and at real speed on request.
+
+- The solver runs about 1.7 times as fast: 270 instead of 156 steps a second on the 4-into-1 exhaust, 745 instead of about 400 with coarse walls (Apple M5). It stores the air in half precision where the browser allows it, and each frame does as many steps as fit.
+- **Shown at** tells how fast the picture really moves, in rpm or Hz and as a share of the real speed.
+- **Animation**: type how many seconds you want and press Record. The page waits until the cycles repeat, records one and plays it at the real speed. Shown at then slows it down.
+
 ## 0.12.0 · 2026-12-31
 
 Simpler controls.

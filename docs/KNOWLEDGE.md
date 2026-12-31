@@ -152,3 +152,19 @@ A gap between two bodies leaks if a layer of cell centers lands in it, so it dep
 - Several inlets, pulses and port readings run on the GPU only. The Blood tests cover their geometry, not their flow.
 - Automated checks ran in Chromium. The page is used in Firefox but has no automated check there.
 - Nothing in the page measures forces or finds frequencies by itself yet. The port readings show curves only.
+
+## Speed
+
+Measured on an Apple M5 with the 4-into-1 exhaust (97 × 78 × 128 cells, 740 fine blocks), 2026-12-31. Memory traffic limits the solver, not arithmetic:
+
+| Change | Main pass |
+|---|---|
+| Before | 2.4 ms |
+| Collision unrolled by hand | 2.4 ms |
+| Cells visited in rows instead of 4 × 4 × 4 groups | 2.0 ms |
+| Half precision | 1.2 ms |
+| Half precision, in rows | 1.3 ms |
+
+- The solver stores each population as its difference from air at rest, times 64, in `f16` (`load` and `store`). `host.js` swaps the `Stored` alias when the browser has `shader-f16`, else it stays `f32`. After 3600 steps the outflow of the exhaust differs by 0.1% between the two, the total energy by 0.4%; around a wing the energy differs by 0.2% after 3000 steps.
+- Do not retry: skipping blocks of still air. Sound reaches the whole box within a cycle, so nothing sleeps. Taking addresses inside a fine block from the position instead of the table made the fine passes slower.
+- A recording keeps the velocities, pressures and trails of up to 48 moments of one cycle, at most 1 GB, and freezes the fine blocks meanwhile. A cycle counts as settled when the mean, lowest and highest flow of every port change by less than 3% of the peak.

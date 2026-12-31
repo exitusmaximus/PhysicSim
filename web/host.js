@@ -151,7 +151,6 @@ function geometryWorker() {
         mouths: copy(wasm.sim_copy_mouths, n, Uint32Array),
         inlets: copy(wasm.sim_copy_inlet_cells, wasm.sim_get_inlet_cell_count(sim), Uint32Array),
         cells: copy(c.budget ? wasm.sim_copy_amr_cells : wasm.sim_copy_cell_type, n, Uint32Array),
-        f: live ? new Float32Array() : copy(wasm.sim_copy_f_src, wasm.sim_get_f_len(sim)),
         moments: copy(wasm.sim_copy_moments, 4 * n),
       };
       const dims = [wasm.sim_get_nx(sim), wasm.sim_get_ny(sim), wasm.sim_get_nz(sim)];
@@ -168,8 +167,12 @@ const pipes = {};
 const blend = { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" };
 const premultiplied = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
 
+// Half precision moves half the memory per step and makes the solver about 1.5 times as fast.
+const half = () => device.features.has("shader-f16");
+
 async function buildPipelines(shaders) {
   const modules = {};
+  if (half()) shaders.lbm = "enable f16;\n" + shaders.lbm.replace("alias Stored = f32;", "alias Stored = f16;");
   for (const [label, code] of Object.entries(shaders)) modules[label] = device.createShaderModule({ label, code });
   const compute = async (key, shader = key, entryPoint = "main") => {
     pipes[key] = await device.createComputePipelineAsync({
@@ -196,7 +199,7 @@ async function buildPipelines(shaders) {
     compute("lbm"), compute("vorticity"), compute("particle_step"),
     ...["score", "regrid", "remap", "advance_half", "advance_full", "restrict_cells"].map(k => compute(k, "lbm", k)),
     compute("detail_fields", "vorticity", "detail_fields"), compute("measure", "vorticity", "measure"),
-    compute("carry", "lbm", "carry"), compute("carry_trails", "particle_step", "carry_trails"),
+    compute("carry", "lbm", "carry"), compute("fill", "lbm", "fill"), compute("carry_trails", "particle_step", "carry_trails"),
     compute("sample_point", "volume_render", "sample_point"),
     render("solid", "mesh", "triangle-list", true), render("shell", "mesh", "triangle-list"),
     render("volume", "volume", "triangle-list"), render("line", "line", "line-list"),
@@ -289,11 +292,11 @@ function upload(data) {
   sim.set([...dir, speed], 28);
   inletPorts.forEach((id, slot) => sim.set([...ports.subarray(id * PORT + 4, id * PORT + 7)].map(x => -x), 28 + 4 * slot));
   const params = buffer("simulation", sim, uniform), view = buffer("camera", views, uniform);
-  const bytes = cells.length * 19 * 4;
-  const f = buffer("distributions A", data.live ? bytes : data.f), g = buffer("distributions B", bytes);
+  const word = half() ? 2 : 4, bytes = cells.length * 19 * word;
+  const f = buffer("distributions A", bytes), g = buffer("distributions B", bytes);
   const types = buffer("cell types", cells);
-  const moments = buffer("moments", data.moments, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, fineCells * 16);
-  const fine = ["fine A", "fine B", "half step"].map(label => buffer(label, fineCells * 19 * 4));
+  const moments = buffer("moments", data.moments, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, fineCells * 16);
+  const fine = ["fine A", "fine B", "half step"].map(label => buffer(label, fineCells * 19 * word));
   const address = buffer("cell addresses", capacity ? cells.length * 8 : 8);
   const table = new Uint32Array(4 + MAX_BLOCKS + 2 * blockCount);
   table[3] = capacity;
@@ -324,7 +327,7 @@ function upload(data) {
   const fields = texture("flow fields", dims);
   const detail = texture("fine fields", capacity ? [80, 80, 10 * Math.ceil(capacity / 64)] : [1, 1, 1]);
   const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-  const trails = buffer("trails", PARTICLES * TRAIL * 16);
+  const trails = buffer("trails", PARTICLES * TRAIL * 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
   const lines = domainLines(info, ports, data.config.mode, inletPorts, data.config.closed);
   // Every open port of a sealed inlet is metered: inlets where they blow, outlets two cells inside,
   // since air drawn back in reaches the mouth itself from all sides.
@@ -375,6 +378,14 @@ function upload(data) {
     views[39] = Math.max(u * [3.2, Math.max(4.5, 1.8 * info[20]), Math.max(peak, 1.8 * info[20])][data.config.mode], 2.5 * wind);
   }
   setSpeed(speed);
+  if (!data.live) {
+    const enc = device.createCommandEncoder(), cp = enc.beginComputePass();
+    cp.setPipeline(pipes.fill);
+    cp.setBindGroup(0, bind("fill", params, null, null, f, moments));
+    cp.dispatchWorkgroups(...groups);
+    cp.end();
+    device.queue.submit([enc.finish()]);
+  }
   flags.set([...dims, !wind], 40);
   views.set([h, stride * 0.57, 0.64], 52);
   // The mean corner is the same point of the part however it is turned.
@@ -643,7 +654,7 @@ function updateView() {
 }
 
 // One frame of flow: a few time steps, then the fields and trails that show them.
-function simulate(s, enc, regrid, shown) {
+function simulate(s, enc, regrid, shown, visible = true) {
   s.ints[24] = shown;
   s.ints[14] = s.step;
   device.queue.writeBuffer(s.params, 0, s.sim);
@@ -658,7 +669,7 @@ function simulate(s, enc, regrid, shown) {
     dispatch("regrid", 1);
     dispatch("remap", ...s.groups);
   }
-  if (playing) {
+  if (running()) {
     for (let i = 0; i < SUBSTEPS; i++) {
       if (s.capacity) {
         dispatch("advance_half", 8, s.capacity);
@@ -669,22 +680,24 @@ function simulate(s, enc, regrid, shown) {
       s.step++;
     }
   }
-  dispatch("vorticity", ...s.groups);
-  if (s.capacity) dispatch("detail_fields", 16, s.capacity);
-  if (playing) dispatch("particle_step", Math.ceil(PARTICLES / 64));
-  if (playing && s.measure) dispatch("measure", s.meters.length);
+  if (visible) dispatch("vorticity", ...s.groups);
+  if (visible && s.capacity) dispatch("detail_fields", 16, s.capacity);
+  if (running()) dispatch("particle_step", Math.ceil(PARTICLES / 64));
+  if (running() && s.measure) dispatch("measure", s.meters.length);
   cp.end();
   s.ready = true;
+  if (running()) recordLoop(s, enc);
 }
 
-const regridDue = s => s.capacity && (!s.ready || (playing && s.step > 0 && s.step % REGRID_STEPS === 0));
+// A recording keeps the same fine blocks from its first picture to its last.
+const regridDue = s => s.capacity && (!s.ready || (running() && !loop?.pictures && s.step > 0 && s.step % REGRID_STEPS === 0));
 
-// Pulses play in slow motion. Each frame runs as many batches of steps as the GPU manages at a smooth rate.
-const pace = { scene: null, batches: 1, most: 8, frames: 0, since: 0, step: 0, speed: 0 };
+// Pulses play in slow motion. Each frame runs as many batches of steps as fit in it, at 22 to 33 frames a second.
+const pace = { scene: null, batches: 1, frames: 0, since: 0, step: 0, speed: 0 };
 
 function keepPace(s) {
   const now = performance.now();
-  if (pace.scene !== s) Object.assign(pace, { scene: s, batches: 1, most: 8, frames: 0, speed: 0 });
+  if (pace.scene !== s) Object.assign(pace, { scene: s, batches: 1, frames: 0, speed: 0 });
   if (!pace.frames++) {
     pace.since = now;
     pace.step = s.step;
@@ -693,8 +706,8 @@ function keepPace(s) {
   const each = (now - pace.since) / 30;
   pace.speed = (s.step - pace.step) / (now - pace.since) * 1000;
   pace.frames = 0;
-  if (each > 28 && pace.batches > 1) pace.most = --pace.batches;
-  else if (each < 19 && pace.batches < pace.most) pace.batches++;
+  if (each > 45 && pace.batches > 1) pace.batches--;
+  else if (each < 30) pace.batches++;
 }
 
 function frame() {
@@ -702,26 +715,28 @@ function frame() {
   const s = scene;
   if (s && (playing || dirty)) {
     const field = +$("field").value, shown = field + 8 * liftAxis();
-    if (playing && pulsing()) {
+    if (loop?.done) replayLoop(s);
+    if (running() && pulsing()) {
       keepPace(s);
-      for (let i = 1; i < pace.batches; i++) {
+      for (let i = 1; i < pace.batches && running(); i++) {
         const enc = device.createCommandEncoder();
         drive(s);
-        simulate(s, enc, regridDue(s), shown);
+        simulate(s, enc, regridDue(s), shown, false);
         device.queue.submit([enc.finish()]);
       }
     } else pace.frames = 0;
-    if (playing) drive(s);
+    const live = running();
+    if (live) drive(s);
     if (dirty) updateView();
     const enc = device.createCommandEncoder();
     const regrid = regridDue(s);
     const canRead = s.stats.mapState === "unmapped";
     const readCount = regrid && canRead;
     const sample = canRead && cursor;
-    const readInlet = canRead && playing && config.mode && s.step % REGRID_STEPS === 0;
+    const readInlet = canRead && live && config.mode && s.step % REGRID_STEPS === 0;
     // A zoom or plane change can arrive while a paused frame is still reading back.
     if (cursor && !canRead && !playing) dirty = true;
-    if (playing || !s.ready || s.ints[24] !== shown) {
+    if (live || !s.ready || s.ints[24] !== shown) {
       simulate(s, enc, regrid, shown);
       if (readCount) enc.copyBufferToBuffer(s.grid, 0, s.stats, 0, 16);
     }
@@ -733,7 +748,7 @@ function frame() {
       cp.end();
       enc.copyBufferToBuffer(s.point, 0, s.stats, 16, 16);
     }
-    const readRecord = playing && s.measure && s.recordRead.mapState === "unmapped";
+    const readRecord = live && s.measure && s.recordRead.mapState === "unmapped";
     if (readRecord) enc.copyBufferToBuffer(s.record, 0, s.recordRead, 0, s.record.size);
     if (readInlet) enc.copyBufferToBuffer(s.moments, s.inletCell * 16, s.stats, 32, 16);
     const rp = enc.beginRenderPass({
@@ -792,9 +807,8 @@ function frame() {
         }
       }).catch(err => { if (scene === s && !stopped) fail(err); });
     }
-    // Seconds of real time per step, against the steps done per second.
-    const slower = soundSpeed() / (0.57735 * s.info[3] / 1000) / pace.speed;
-    $("steps").textContent = (pulsing() && pace.scene === s && pace.speed ? "Slowed " + (+slower.toPrecision(2)).toLocaleString() + "×  ·  " : "") + "Step " + s.step.toLocaleString();
+    $("steps").textContent = (loop?.done ? "Replay" : "Step " + s.step.toLocaleString());
+    if (pulsing()) showSpeed(s);
   }
   requestAnimationFrame(frame);
 }
@@ -932,6 +946,7 @@ function buildSequencer() {
 }
 
 function showTiming() {
+  endLoop();
   $("widthVal").value = sequence.kind ? Math.round(180 * sequence.width) + "°" : Math.round(100 * sequence.width) + "%";
   $("rate").value = sequence.rate;
   $("rateSlide").value = Math.log10(sequence.rate);
@@ -975,6 +990,8 @@ function sequencerControls() {
     sequence[id] = +e.target.value;
     showTiming();
   };
+  $("record").onclick = () => startLoop().catch(fail);
+  showLoop();
   $("rateSlide").oninput = e => { sequence.rate = +(10 ** e.target.value).toPrecision(2); showTiming(); };
   $("level").oninput = e => { sequence.level = e.target.value / 100; showTiming(); };
   $("width").oninput = e => { sequence.width = +e.target.value; showTiming(); };
@@ -1085,6 +1102,143 @@ function drawMeters() {
     for (let k = 0; k < list.length; k += every) c.lineTo((k + wide - list.length) / wide * w, h / 2 - list[k] / peak * (h / 2 - 2 * ratio));
     c.stroke();
   });
+}
+
+// ---- Loop: one settled cycle, recorded and repeated at up to the real speed ----
+
+const LOOP_PICTURES = 48, LOOP_BYTES = 2 ** 30, LOOP_TRIES = 8;
+// done: it plays. pictures: it records. Neither: it waits until the cycles repeat.
+let loop = null;
+const running = () => playing && !loop?.done;
+
+// What each port did over the last cycle. The same twice in a row means that the air has settled.
+function lastCycle(s) {
+  const span = meterSpan();
+  if (s.meters.some(m => m.flow.length < span)) return null;
+  return s.meters.map(m => {
+    const list = m.flow.slice(-span);
+    return [list.reduce((a, x) => a + x, 0) / span, Math.min(...list), Math.max(...list)].map(u => u * m.area);
+  });
+}
+
+function change(a, b) {
+  if (!a || !b) return Infinity;
+  const peak = Math.max(1e-9, ...b.flat().map(Math.abs));
+  return Math.max(...b.flat().map((x, i) => Math.abs(x - a.flat()[i]))) / peak;
+}
+
+async function startLoop() {
+  if (loop) { endLoop(); return; }
+  if (!$("loopTime").reportValidity()) return;
+  const s = scene, size = s.moments.size + s.trails.size;
+  const count = Math.max(8, Math.min(LOOP_PICTURES, Math.floor(LOOP_BYTES / size)));
+  $("record").disabled = true;
+  device.pushErrorScope("out-of-memory");
+  // One more than the cycle has, to go on from where the live run stopped.
+  const buffers = Array.from({ length: count + 1 }, () =>
+    device.createBuffer({ label: "loop", size, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST }));
+  const failed = await device.popErrorScope();
+  $("record").disabled = false;
+  if (failed || scene !== s) {
+    buffers.forEach(b => b.destroy());
+    if (failed) $("loopNote").textContent = "The graphics card has too little free memory to record. Use a coarser grid.";
+    return;
+  }
+  loop = { scene: s, buffers, count, from: s.cycle, last: lastCycle(s), tries: 0, off: Infinity, pictures: 0, done: false };
+  if (!playing) $("toggle").click();
+  showLoop();
+}
+
+function copyLoop(s, enc, k, back) {
+  const store = loop.buffers[k], split = s.moments.size;
+  if (back) {
+    enc.copyBufferToBuffer(store, 0, s.moments, 0, split);
+    enc.copyBufferToBuffer(store, split, s.trails, 0, s.trails.size);
+  } else {
+    enc.copyBufferToBuffer(s.moments, 0, store, 0, split);
+    enc.copyBufferToBuffer(s.trails, 0, store, split, s.trails.size);
+  }
+}
+
+// Runs after each batch of steps.
+function recordLoop(s, enc) {
+  if (loop?.scene !== s) return;
+  const passed = s.cycle - loop.from;
+  if (loop.pictures) {
+    if (passed >= 1) {
+      copyLoop(s, enc, loop.count);
+      Object.assign(loop, { done: true, time: 0, then: performance.now(), shown: -1, frames: 60 });
+      $("speedSlide").value = 0;
+      showLoop();
+    } else if (passed * loop.count >= loop.pictures) copyLoop(s, enc, loop.pictures++);
+  } else if (passed >= 1) {
+    const now = lastCycle(s);
+    loop.off = change(loop.last, now);
+    loop.last = now;
+    loop.from = s.cycle;
+    if (loop.off < 0.03 || ++loop.tries === LOOP_TRIES) copyLoop(s, enc, loop.pictures++);
+  }
+}
+
+// Whole cycles, so that the animation starts over without a jump.
+const loopCycles = () => Math.max(1, Math.round($("loopTime").value * cyclesPerSecond()));
+
+function replayLoop(s) {
+  const now = performance.now(), passed = (now - loop.then) / 1000, rate = cyclesPerSecond();
+  loop.then = now;
+  if (!playing) return;
+  loop.frames += 0.05 * (1 / Math.max(passed, 0.001) - loop.frames);
+  loop.time = (loop.time + passed * 10 ** $("speedSlide").value) % (loopCycles() / rate);
+  const k = Math.min(loop.count - 1, Math.floor(loop.time * rate % 1 * loop.count));
+  if (k === loop.shown) return;
+  loop.shown = k;
+  const enc = device.createCommandEncoder();
+  copyLoop(s, enc, k, true);
+  device.queue.submit([enc.finish()]);
+  // The fields on screen are out of date.
+  s.ints[24] = 99;
+}
+
+function endLoop() {
+  if (!loop) return;
+  const { scene: s, buffers, done } = loop;
+  if (done && scene === s) {
+    const enc = device.createCommandEncoder();
+    copyLoop(s, enc, loop.count, true);
+    device.queue.submit([enc.finish()]);
+    s.ints[24] = 99;
+  }
+  buffers.forEach(b => b.destroy());
+  loop = null;
+  dirty = true;
+  showLoop();
+}
+
+function showLoop() {
+  $("record").textContent = !loop ? "Record" : loop.done ? "Back to live" : "Cancel";
+  $("speedSlide").disabled = !loop?.done;
+  if (!loop) $("loopNote").textContent = "Records the flow once it repeats, then plays it at the real speed.";
+}
+
+// How fast the picture really moves, next to the rate that is being calculated.
+function showSpeed(s) {
+  const digits = x => +x.toPrecision(2), rate = cyclesPerSecond();
+  // Steps in a second of real time, against the steps done in one.
+  const live = pace.scene === s ? pace.speed / (rate * cycleSteps()) : 0;
+  const speed = loop?.done ? 10 ** $("speedSlide").value : live;
+  if (!loop?.done && live) $("speedSlide").value = Math.log10(live);
+  $("speedVal").value = !speed ? "" : digits(speed * sequence.rate).toLocaleString() + (sequence.kind ? " rpm" : " Hz") +
+    (speed > 0.995 ? " · real speed" : " · 1/" + digits(1 / speed).toLocaleString() + " speed");
+  if (!loop) return;
+  const cycle = live ? 1 / rate / live : 0, passed = s.cycle - loop.from;
+  if (loop.done) {
+    const each = loop.frames / rate / speed;
+    $("loopNote").textContent = loop.time.toFixed(2) + " of " + digits(loopCycles() / rate) + " s · " + loopCycles() + (loopCycles() > 1 ? " cycles." : " cycle.") +
+      (each < 8 ? " The screen only shows about " + digits(each) + " pictures per cycle at this speed. Slow it down to follow single pulses." : "") +
+      (loop.off < 0.03 ? "" : " The flow had not fully settled: the last two cycles differ by " + (loop.off < 9 ? Math.round(100 * loop.off) + "%." : "an unknown amount."));
+  } else $("loopNote").textContent = (loop.pictures ? "Recording" : "Waiting until the flow repeats, cycle " + (loop.tries + 1) + " of at most " + LOOP_TRIES) +
+    (live ? " · " + Math.ceil((1 - passed) * cycle) + " s left" + (loop.pictures ? "" : " in this cycle") : "") +
+    (loop.off < 9 && !loop.pictures ? " · last change " + Math.round(100 * loop.off) + "%" : "");
 }
 
 const turns = ["turnX", "turnY", "turnZ"];
@@ -1255,6 +1409,7 @@ async function receive(data) {
     fitView(true);
     $("mesh").value = ports.length ? "glass" : "solid";
   } else camera.fit = 0;
+  endLoop();
   if (data.live) next.carryOver(scene);
   scene?.destroy();
   scene = next;
@@ -1311,7 +1466,7 @@ async function boot() {
   if (!adapter) throw Error("No WebGPU adapter found. Check browser hardware acceleration.");
   // Fine grids need larger buffers than the WebGPU defaults.
   const { maxBufferSize, maxStorageBufferBindingSize } = adapter.limits;
-  device = await adapter.requestDevice({ requiredLimits: { maxBufferSize, maxStorageBufferBindingSize } });
+  device = await adapter.requestDevice({ requiredFeatures: ["shader-f16"].filter(f => adapter.features.has(f)), requiredLimits: { maxBufferSize, maxStorageBufferBindingSize } });
   device.addEventListener("uncapturederror", e => fail(e.error));
   device.lost.then(() => fail(Error("WebGPU device lost. Reload the page to restart.")));
   canvas = $("view");

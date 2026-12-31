@@ -43,6 +43,8 @@ test "wgsl emitter generates balanced 3d d3q19 compute and render shaders" {
     assert lbm.contains("@compute @workgroup_size(4, 4, 4)")
     assert lbm.contains("lbm_eq")
     assert lbm.contains("fn carry(")
+    // The page finds this line to switch to half precision.
+    assert lbm.contains("alias Stored = f32;")
     assert lbm.contains("smag_cs2_18")
     assert lbm.contains("fn score(") && lbm.contains("fn regrid(")
     assert lbm.contains("fn remap(") && lbm.contains("fn restrict_cells(")

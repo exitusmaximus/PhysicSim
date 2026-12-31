@@ -66,14 +66,20 @@ fn block_dims(dims: vec3<u32>) -> vec3<u32> {
 }
 @group(0) @binding(0) var<uniform> params: SimUniforms;
 @group(0) @binding(1) var<storage, read> cell_type: array<u32>;
-@group(0) @binding(2) var<storage, read> f_src: array<f32>;
-@group(0) @binding(3) var<storage, read_write> f_dst: array<f32>;
+@group(0) @binding(2) var<storage, read> f_src: array<Stored>;
+@group(0) @binding(3) var<storage, read_write> f_dst: array<Stored>;
 @group(0) @binding(4) var<storage, read_write> moments: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> grid: Grid;
-@group(0) @binding(6) var<storage, read_write> fine_src: array<f32>;
-@group(0) @binding(7) var<storage, read_write> half_step: array<f32>;
-@group(0) @binding(8) var<storage, read_write> fine_dst: array<f32>;
+@group(0) @binding(6) var<storage, read_write> fine_src: array<Stored>;
+@group(0) @binding(7) var<storage, read_write> half_step: array<Stored>;
+@group(0) @binding(8) var<storage, read_write> fine_dst: array<Stored>;
 @group(0) @binding(9) var<storage, read_write> address: array<vec2<u32>>;
+// Memory traffic limits the speed, so the page swaps in f16 where the browser has it. Only the
+// difference from air at rest is kept, which leaves the few digits of f16 to the flow itself.
+alias Stored = f32;
+fn load(v: Stored, q: u32) -> f32 { return f32(v) / 64.0 + WI[q]; }
+fn store(v: f32, q: u32) -> Stored { return Stored((v - WI[q]) * 64.0); }
+
 struct Carry { nx: u32, ny: u32, nz: u32, h: f32, dx: f32, dy: f32, dz: f32 };
 @group(0) @binding(10) var<uniform> old: Carry;
 @group(0) @binding(11) var<storage, read> old_type: array<u32>;
@@ -137,7 +143,16 @@ fn carry(@builtin(global_invocation_id) p: vec3<u32>) {
     }
   }
   moments[i] = m;
-  for (var q = 0u; q < 19u; q++) { f_dst[q * cell_count() + i] = lbm_eq(q, m.w, m.x, m.y, m.z); }
+  for (var q = 0u; q < 19u; q++) { f_dst[q * cell_count() + i] = store(lbm_eq(q, m.w, m.x, m.y, m.z), q); }
+}
+
+// The air a run starts with.
+@compute @workgroup_size(4, 4, 4)
+fn fill(@builtin(global_invocation_id) p: vec3<u32>) {
+  if (any(p >= size())) { return; }
+  let i = at(p);
+  let m = moments[i];
+  for (var q = 0u; q < 19u; q++) { f_dst[q * cell_count() + i] = store(lbm_eq(q, m.w, m.x, m.y, m.z), q); }
 }
 
 fn direction(q: u32) -> vec3<i32> {
@@ -260,7 +275,7 @@ fn boundary(p: vec3<u32>, i: u32, ct: u32) {
     var rho = 0.0;
     var momentum = vec3<f32>(0.0);
     for (var q = 0u; q < 19u; q++) {
-      let f = f_src[q * cell_count() + j];
+      let f = load(f_src[q * cell_count() + j], q);
       rho += f;
       momentum += vec3<f32>(direction(q)) * f;
     }
@@ -281,7 +296,7 @@ fn boundary(p: vec3<u32>, i: u32, ct: u32) {
   }
   moments[i] = vec4<f32>(v, density);
   for (var q = 0u; q < 19u; q++) {
-    f_dst[q * cell_count() + i] = lbm_eq(q, density, v.x, v.y, v.z);
+    f_dst[q * cell_count() + i] = store(lbm_eq(q, density, v.x, v.y, v.z), q);
   }
 }
 
@@ -427,8 +442,8 @@ fn block_parent(slot: u32, local: u32) -> vec3<u32> {
 }
 
 fn previous(i: u32, q: u32) -> f32 {
-  if (i < cell_count()) { return f_src[q * cell_count() + i]; }
-  return fine_src[q * fine_count() + i - cell_count()];
+  if (i < cell_count()) { return load(f_src[q * cell_count() + i], q); }
+  return load(fine_src[q * fine_count() + i - cell_count()], q);
 }
 
 fn wall_normal(i: u32) -> vec3<f32> {
@@ -487,10 +502,10 @@ fn incoming(p: vec3<i32>, i: u32, q: u32) -> f32 {
   let d = direction(q);
   let mid = site(p - d);
   if (mid == WALL) {
-    if (i >= cell_count()) { return half_step[OPP[q] * fine_count() + i - cell_count()] + slide(p, i, q); }
+    if (i >= cell_count()) { return load(half_step[OPP[q] * fine_count() + i - cell_count()], OPP[q]) + slide(p, i, q); }
     return previous(i, OPP[q]) + slide(p, i, q);
   }
-  if (mid >= cell_count()) { return half_step[q * fine_count() + mid - cell_count()]; }
+  if (mid >= cell_count()) { return load(half_step[q * fine_count() + mid - cell_count()], q); }
   let src = site(p - 2 * d);
   if (src == WALL) { return previous(i, OPP[q]) + slide(p - d, i, q); }
   return previous(src, q);
@@ -518,8 +533,8 @@ fn fine_step(gid: vec3<u32>, first: bool) {
   let state = collide(fi, 0.5 + 2.0 * (params.tau + calm(p) - 0.5));
   for (var q = 0u; q < 19u; q++) {
     let dst = q * fine_count() + i - cell_count();
-    if (first) { half_step[dst] = state.f[q]; }
-    else { fine_dst[dst] = state.f[q]; }
+    if (first) { half_step[dst] = store(state.f[q], q); }
+    else { fine_dst[dst] = store(state.f[q], q); }
   }
   if (!first) { moments[i] = state.hydro; }
 }
@@ -559,13 +574,13 @@ fn main(@builtin(global_invocation_id) p: vec3<u32>) {
       gained = before + (gained - before) / f32(countOneBits(mask));
     } else {
       let c = vec3<u32>(vec3<i32>(p) - direction(q));
-      if (any(c >= size()) || (cell_type[at(c)] & 7u) == 1u) { fi[q] = f_src[OPP[q] * n + i] + slide(2 * vec3<i32>(p) + max(-direction(q), vec3<i32>(0)), i, q); }
-      else { fi[q] = f_src[q * n + at(c)]; }
+      if (any(c >= size()) || (cell_type[at(c)] & 7u) == 1u) { fi[q] = load(f_src[OPP[q] * n + i], q) + slide(2 * vec3<i32>(p) + max(-direction(q), vec3<i32>(0)), i, q); }
+      else { fi[q] = load(f_src[q * n + at(c)], q); }
     }
   }
   fi[0] -= gained;
   let state = collide(fi, params.tau + calm(p));
-  for (var q = 0u; q < 19u; q++) { f_dst[q * n + i] = state.f[q]; }
+  for (var q = 0u; q < 19u; q++) { f_dst[q * n + i] = store(state.f[q], q); }
   moments[i] = state.hydro;
 }
 
@@ -584,10 +599,10 @@ fn restrict_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
   for (var q = 0u; q < 19u; q++) {
     var sum = 0.0;
     for (var k = 0u; k < 8u; k++) {
-      if ((mask & (1u << k)) != 0u) { sum += fine_dst[q * fine_count() + base + k]; }
+      if ((mask & (1u << k)) != 0u) { sum += load(fine_dst[q * fine_count() + base + k], q); }
     }
     let mean = sum / volume;
-    f_dst[q * cell_count() + i] = mean;
+    f_dst[q * cell_count() + i] = store(mean, q);
     rho += mean;
     momentum += vec3<f32>(direction(q)) * mean;
   }
