@@ -7,7 +7,7 @@ The browser runs a D3Q19 lattice Boltzmann simulation on WebGPU. Blood compiles 
 - [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md): measured links between angle, wind speed, size, forces and wake frequency.
 - [2_5d_coupled_slice_flow_simulator_plan.md](2_5d_coupled_slice_flow_simulator_plan.md): the original plan, kept for history. The simulator is fully 3D now.
 
-<details>
+<details open>
 <summary><b>Run</b></summary>
 
 Open **https://exitusmaximus.github.io/PhysicSim/** in a WebGPU browser. Nothing to install, and STL files stay on your computer.
