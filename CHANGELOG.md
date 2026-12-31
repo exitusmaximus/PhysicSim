@@ -2,6 +2,16 @@
 
 Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
 
+## 0.14.0 · 2026-12-31
+
+One air speed, and wind from either side.
+
+- **Air speed**, in km/h, replaces Real air speed and Air speed on the grid. It drives the flow, so faster air moves faster on screen. Changing it keeps the air moving instead of starting again.
+- The control stops at the highest speed the part allows. Before, it kept the number you asked for and used a lower one.
+- **Wind along** has both directions of each axis.
+- Steady flow also runs as fast as the computer manages, about 800 steps a second around a wing (Apple M5) where a 60 Hz screen used to allow 180, and the panel says how much slower than reality that is.
+- Speeds and pressures are always shown in real units.
+
 ## 0.13.0 · 2026-12-31
 
 Faster, and at real speed on request.

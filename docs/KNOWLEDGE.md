@@ -39,7 +39,7 @@ Solid cells carry direction bits too, so compare the type with `& 7u`.
 
 ### Open faces (`open_air`)
 
-The box ends the simulation, not the air. Air at a face is split into the wave going out, taken from inside, and the one coming in, which drifts towards the undisturbed outside. The upstream face settles at the wind speed and the others at the outside pressure.
+The box ends the simulation, not the air. Air at a face is split into the wave going out, taken from inside, and the one coming in, which drifts towards the undisturbed outside. The upstream face settles at the wind speed and the others at the outside pressure. Wind the other way has a negative `wind` in the solver; the part, the camera and the sections stay where they are. The voxelizer always puts the open inlet at the start of the axis, so `upload` in `host.js` moves it to the end.
 
 The drift rate is `1 / longest axis`. It was tuned on a wing tilted by 28°, against a much larger box with the same cell size:
 
@@ -165,6 +165,7 @@ Measured on an Apple M5 with the 4-into-1 exhaust (97 × 78 × 128 cells, 740 fi
 | Half precision | 1.2 ms |
 | Half precision, in rows | 1.3 ms |
 
-- The solver stores each population as its difference from air at rest, times 64, in `f16` (`load` and `store`). `host.js` swaps the `Stored` alias when the browser has `shader-f16`, else it stays `f32`. After 3600 steps the outflow of the exhaust differs by 0.1% between the two, the total energy by 0.4%; around a wing the energy differs by 0.2% after 3000 steps.
+- The solver stores each population as its difference from air at rest, times 64, in `f16` (`load` and `store`). `host.js` swaps the `Stored` alias when the browser has `shader-f16`, else it stays `f32`. After 3600 steps the outflow of the exhaust differs by 0.1% between the two, the total energy by 0.4%; after 3000 steps it differs by 0.2% around the sphere and by 0.7% around a wing tilted by 25°, whose wake swings.
+- A test that loads a file must check the part name on the page: a missing file leaves the sphere without an error.
 - Do not retry: skipping blocks of still air. Sound reaches the whole box within a cycle, so nothing sleeps. Taking addresses inside a fine block from the position instead of the table made the fine passes slower.
 - A recording keeps the velocities, pressures and trails of up to 48 moments of one cycle, at most 1 GB, and freezes the fine blocks meanwhile. A cycle counts as settled when the mean, lowest and highest flow of every port change by less than 3% of the peak.

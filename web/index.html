@@ -187,10 +187,10 @@
             </div>
             <div id="roles" hidden></div>
           </details>
+          <div class="range" id="inletRow"><label class="row"><span id="speedLabel"></span><input type="number" id="speed" min="21" max="1070" step="any" required title="The speed of the air. Sound is 1236 km/h at 20 °C, and above about 430 km/h results get rough"></label><input id="inlet" type="range" min="0.0098" max="0.5" step="any" value="0.06" aria-labelledby="speedLabel"></div>
+          <div class="muted" id="airNote"></div>
           <div class="range" id="windRow"><div class="row"><label for="wind">Wind outside</label><output id="windVal" for="wind"></output></div><input id="wind" type="range" min="0" max="0.1" step="0.005" value="0" title="Air flowing past the part. 0 is still air"></div>
-          <label class="row" id="axisRow">Wind along<select id="axis"><option value="0">X</option><option value="1">Y</option><option value="2" selected>Z</option></select></label>
-          <label class="row" id="realRow">Real air speed · km/h<input type="number" id="real" min="1" max="400" step="any" placeholder="off" title="Shows speed in m/s, pressure in Pa and rotation in 1/s for air at 1.2 kg/m³. Rotation assumes an STL in millimeters."></label>
-          <div class="muted" id="realNote" hidden></div>
+          <label class="row" id="axisRow">Wind along<select id="axis"><option value="0">+X</option><option value="3">−X</option><option value="1">+Y</option><option value="4">−Y</option><option value="2" selected>+Z</option><option value="5">−Z</option></select></label>
           <div id="effective" hidden></div>
         </section>
         <fieldset id="timing" hidden>
@@ -218,7 +218,6 @@
             <summary>Accuracy and speed</summary>
             <div class="range" id="gridRow"><div class="row"><label for="grid">Cells along the box</label><output id="gridVal" for="grid">96</output></div><input id="grid" type="range" min="24" max="160" step="8" value="96"></div>
             <label class="row">Walls<select id="budget"><option value="1024" selected>Fine cells</option><option value="0">Coarse · faster</option></select></label>
-            <div class="range" id="inletRow"><div class="row"><label for="inlet">Air speed on the grid</label><output id="inletVal" for="inlet"></output></div><input id="inlet" type="range" min="0.01" max="0.5" step="0.005" value="0.06" title="How many grid cells the air crosses per time step. Sound crosses 0.577, so stay at 0.2 or below for real air speeds well under the speed of sound"></div>
             <label class="row">Reynolds number<input type="number" id="re" min="5" max="10000000" value="200000" required></label>
             <div id="gridNote"></div>
           </details>

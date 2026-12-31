@@ -81,7 +81,7 @@ priv fn select_ports(openings: [Opening], inlet: u32, outlet: u32) -> (u32, u32)
     (a, b)
 }
 
-priv const MAX_PORT_SPEED: f32 = 0.1
+priv const MAX_PORT_SPEED: f32 = 0.4
 
 /// How many times faster the air leaves than it enters, from the port areas (at least 1).
 /// Pulsed inlets take turns, so only the largest counts.
@@ -167,9 +167,8 @@ priv fn build_state_from_tris(
         }
     }
     let narrowing = port_narrowing(mode, openings, inlet_id, outlet_id, inlets, closed_ports, pulsed)
-    // The lattice is only accurate well below its speed of sound, also in the narrower port.
-    // A higher setting is a deliberate choice, so it may be reached there but not exceeded.
-    let u_max = std.f32.max(MAX_PORT_SPEED, u_inlet) / narrowing
+    // The narrower port must stay stable too.
+    let u_max = MAX_PORT_SPEED / narrowing
     let params = LbmParams.new(if mode == .External { u_inlet } else { std.f32.min(u_inlet, u_max) }, reynolds, char_cells, inlet_dir)
     params.driven = mode != .External
     // Still until sim_set_wind.
@@ -348,8 +347,13 @@ pub fn sim_rebuild(
 @export("sim_set_wind")
 pub fn sim_set_wind(handle: u64, wind: f32) -> i32 {
     let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
-    if st.mode == .Fan {
-        st.params.wind = std.f32.clamp(wind, 0.0, 0.1)
+    // Around a part the wind is the inlet itself, so only its direction counts.
+    if st.mode == .External {
+        st.params.inlet_dir_z = if wind < 0.0 { -1.0 } else { 1.0 }
+        st.params.wind = st.params.u_inlet * st.params.inlet_dir_z
+        st.field.seed_equilibrium(st.params, st.mode)
+    } else if st.mode == .Fan {
+        st.params.wind = std.f32.clamp(wind, -0.1, 0.1)
         st.field.seed_equilibrium(st.params, st.mode)
     }
     let _ = std.hot.try_box_put(handle, move st)

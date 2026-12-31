@@ -130,23 +130,36 @@ test "a fan delivers its full flow through a narrow throat" {
     }
 }
 
-test "open wind builds up ram pressure on a sphere, not a pressurized tunnel" {
+priv fn ram_on_sphere(turned: bool) fails { SimError } {
     provide { GpuDispatch.CpuNull } {
         let tris = build_sphere_stl(0.0, 0.0, 0.0, 0.5, 12, 20)
         let pad = DomainPadding { upstream: 2.0, downstream: 1.5, lateral: 0.6 }
         let (shifted, domain, dims) = build_domain_for_stl(tris, .External, pad, 36, .Z)?
         let f = LbmField.new(voxelize_mesh(shifted, domain, dims, .External, [], 0, 0))
         let params = LbmParams.new(0.06, 100.0, 1.0 / domain.h, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+        if turned {
+            params.inlet_dir_z = -1.0
+            params.wind = -params.u_inlet
+        }
         f.seed_equilibrium(params, .External)
         for _ in 0..450 { lbm_step_once(mut f, params) }
         let ram = 0.5 * params.u_inlet * params.u_inlet
-        let nose = (domain.stl_min_z / domain.h).to_u64() - 1
+        let nose = if turned { (domain.stl_max_z / domain.h).to_u64() + 1 } else { (domain.stl_min_z / domain.h).to_u64() - 1 }
         let cp = (f.rho[cell_index(dims, dims.nx / 2, dims.ny / 2, nose)] - 1.0) / 3.0 / ram
         assert cp > 0.7
         assert cp < 1.4
-        let upstream = (f.rho[cell_index(dims, 2, 2, 2)] - 1.0) / 3.0 / ram
+        let upstream = (f.rho[cell_index(dims, 2, 2, if turned { dims.nz - 3 } else { 2 })] - 1.0) / 3.0 / ram
         assert upstream.abs() < 0.3
+        assert f.w[cell_index(dims, 2, 2, dims.nz / 2)] * params.inlet_dir_z > 0.8 * params.u_inlet
     }
+}
+
+test "open wind builds up ram pressure on a sphere, not a pressurized tunnel" {
+    ram_on_sphere(false)?
+}
+
+test "wind the other way presses on the other side" {
+    ram_on_sphere(true)?
 }
 
 priv fn swirl_kept(reynolds: f32) -> f32 {

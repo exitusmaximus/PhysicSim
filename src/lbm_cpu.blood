@@ -65,7 +65,7 @@ pub fn lbm_step_once(mut f: LbmField, params: LbmParams) needs { GpuDispatch } {
                     let ease = 1.0 / (std.num.max(nx, std.num.max(ny, nz)) - 1).to_f32()
                     let push = sound * (f.rho[idx] - 1.0)
                     let speed = Vec3.dot(Vec3 { x: f.u[idx], y: f.v[idx], z: f.w[idx] }, out)
-                    let gap = if z == 0 && params.wind > 0.0 { Vec3.dot(far, out) - speed } else { push }
+                    let gap = if Vec3.dot(far, out) < 0.0 { Vec3.dot(far, out) - speed } else { push }
                     let leaving = Vec3.dot(inside, out) + sound * (r - 1.0)
                     let entering = speed - push + 2.0 * ease * gap
                     let through = 0.5 * (leaving + entering)

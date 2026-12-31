@@ -114,7 +114,7 @@ pub struct LbmParams {
     char_len_cells: f32
     /// The inlet is a fan that keeps its flow against back pressure, not open wind.
     driven: bool
-    /// Speed of the air outside along z. Open sides act as outlets when it is still.
+    /// Speed of the air outside along z, negative when it blows the other way. Open sides act as outlets when it is still.
     wind: f32
     /// Viscosity of the real air. The grid can only carry thicker air, but friction at walls uses this.
     nu: f32

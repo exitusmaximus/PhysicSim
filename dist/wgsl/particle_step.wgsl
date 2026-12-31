@@ -35,7 +35,7 @@ struct SimUniforms {
 @group(0) @binding(3) var<storage, read> address: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> inlet_cells: array<u32>;
 @group(0) @binding(5) var<storage, read_write> trails: array<vec4<f32>>;
-struct Carry { nx: u32, ny: u32, nz: u32, h: f32, dx: f32, dy: f32, dz: f32 };
+struct Carry { nx: u32, ny: u32, nz: u32, h: f32, dx: f32, dy: f32, dz: f32, gain: f32 };
 @group(0) @binding(6) var<uniform> old: Carry;
 @group(0) @binding(7) var<storage, read> old_trails: array<vec4<f32>>;
 
@@ -120,7 +120,7 @@ fn density(p: vec3<f32>) -> f32 {
   let c = min(vec3<u32>(p / params.h), size() - 1u);
   let i = at(c);
   let m = moments[i];
-  let fast = max(params.u_inlet, params.wind);
+  let fast = max(params.u_inlet, abs(params.wind));
   let shown = params.field & 7u;
   // Deflection gathers the trails where air is pushed off its path.
   if (shown == 4u) { return 0.05 + 0.95 * smoothstep(0.04, 0.3, length(m.xy) / fast); }

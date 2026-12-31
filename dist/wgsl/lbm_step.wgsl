@@ -80,7 +80,7 @@ alias Stored = f32;
 fn load(v: Stored, q: u32) -> f32 { return f32(v) / 64.0 + WI[q]; }
 fn store(v: f32, q: u32) -> Stored { return Stored((v - WI[q]) * 64.0); }
 
-struct Carry { nx: u32, ny: u32, nz: u32, h: f32, dx: f32, dy: f32, dz: f32 };
+struct Carry { nx: u32, ny: u32, nz: u32, h: f32, dx: f32, dy: f32, dz: f32, gain: f32 };
 @group(0) @binding(10) var<uniform> old: Carry;
 @group(0) @binding(11) var<storage, read> old_type: array<u32>;
 @group(0) @binding(12) var<storage, read> old_moments: array<vec4<f32>>;
@@ -140,6 +140,8 @@ fn carry(@builtin(global_invocation_id) p: vec3<u32>) {
       }
       // Air uncovered by the part starts at rest.
       m = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), sum / max(weight, 0.001), weight > 0.001);
+      // A new air speed keeps the pattern of the flow: pressure goes with the square of the speed.
+      m = vec4<f32>(m.xyz * old.gain, 1.0 + (m.w - 1.0) * old.gain * old.gain);
     }
   }
   moments[i] = m;
@@ -227,7 +229,7 @@ fn open_air(p: vec3<u32>, before: vec4<f32>, inside: vec4<f32>) -> vec4<f32> {
   let push = sound * (before.w - 1.0);
   let speed = dot(before.xyz, n);
   // The upstream face settles at the wind speed, the others at the outside pressure.
-  let gap = select(push, dot(far, n) - speed, n.z < 0.0 && params.wind > 0.0);
+  let gap = select(push, dot(far, n) - speed, dot(far, n) < 0.0);
   let leaving = dot(inside.xyz, n) + sound * (inside.w - 1.0);
   let entering = speed - push + 2.0 * ease * gap;
   let through = 0.5 * (leaving + entering);
@@ -324,7 +326,8 @@ fn score(@builtin(global_invocation_id) p: vec3<u32>,
         }
       }
       // Keep a rotating velocity deficit downstream competitive with wall shear.
-      let deficit = select(0.0, max(0.0, params.wind - v.z), f32(p.z) + 0.5 >= params.wake_start);
+      let along = sign(params.wind);
+      let deficit = select(0.0, max(0.0, along * (params.wind - v.z)), along * (f32(p.z) + 0.5 - params.wake_start) >= 0.0);
       let change = sqrt(diff) + sqrt(2.0 * length(rotation) * deficit);
       atomicMax(&steepness, u32(min(200.0, 100.0 * change / params.u_inlet)));
     }
