@@ -2,6 +2,7 @@
 
 The browser runs a D3Q19 lattice Boltzmann simulation on WebGPU. Blood compiles to WebAssembly for STL import, voxelization, initial conditions and WGSL generation. The page processes files locally in a worker.
 
+- [CHANGELOG.md](CHANGELOG.md): version history from the first plan on.
 - [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md): how the solver is built, why each rule is there, and what not to repeat.
 - [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md): measured links between angle, wind speed, size, forces and wake frequency.
 - [2_5d_coupled_slice_flow_simulator_plan.md](2_5d_coupled_slice_flow_simulator_plan.md): the original plan, kept for history. The simulator is fully 3D now.
@@ -66,7 +67,7 @@ A closed STL is solid only where cell centers lie inside the mesh, so holes, bor
 
 **Port readings** show flow or pressure at every open port over the last two cycles. The figures cover the last cycle: mean flow, share of the total outflow, and the part that flows back. In push and pull they give the peak. Point at a curve to read a moment. The **Source** field colors trails by the inlet they came from.
 
-Tested on a straight pipe, its resonance came out 2–6% below the calculated one, and that of a ported box about 10% below. Pulses are smooth and the gas has one temperature, so the shock-like first burst of a real exhaust valve, cooling along the pipe and engine power are out of reach. Only the front of a speaker cone is simulated.
+Tested on a straight pipe, its resonance came out 2–6% below the calculated one, and that of a ported box about 10% below. Pulses are smooth and the gas has one temperature, so the shock-like first burst of a real exhaust valve, cooling along the pipe and engine power are out of reach. Only the front of a speaker cone is simulated. In pipes about six cells wide, outflow reads about 7% below inflow, so use a finer grid to compare small differences, and keep refinement on.
 
 **Real air speed** converts the legend and readings to m/s, Pa and, for turbulence and vortices, 1/s, for air at 1.2 kg/m³. Rotation assumes an STL in millimeters. In external flow it is the wind or vehicle speed. For a sealed inlet it is the speed of the outside air, and the panel shows the matching inlet speed. With still outside air, and in internal flow, it is the speed whose ram pressure equals the measured inlet pressure; let the flow settle first. The conversion changes the numbers, not the flow picture. It does not change the Reynolds number either, which you set separately.
 

@@ -1,0 +1,74 @@
+# Version history
+
+Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
+
+## 0.9.0 · 2026-12-31
+
+Several inlets, pulses and resonance, all in **Sealed inlet** mode.
+
+- Each port can be an inlet, an outlet or closed, with up to 16 inlets.
+- Air source: steady, pulses, or push and pull.
+- Sequencer with 4 strokes, 2 strokes or 1 to 16 free steps. Delay and volume are set per inlet; rate, pulse length and gas temperature for all.
+- Real time scale from the speed of sound, for STL files in millimeters.
+- Flow and pressure curves for every open port.
+- New Source field: trails colored by the inlet they came from.
+- Vorticity is now called Turbulence. The calculation is the same.
+- Checked against calculated resonances of a pipe (2–6% low) and a ported box (about 10% low).
+
+## 0.8.0 · 2026-12-31
+
+Public release.
+
+- Runs from GitHub Pages, under the MIT license.
+- Inlet speed shows its unit, cells per step, and goes up to 0.5, with warnings above 0.2 and 0.4.
+- Real air speed also converts vorticity and vortices.
+- Choosing Vortices no longer switches the isosurface on.
+- Fixed: air pockets in duct walls ran at up to six times the inlet speed in Sealed inlet mode with refinement on. This came in with 0.5.0.
+- Fixed: browsers could keep an old script for ten minutes after an update.
+
+## 0.7.0 · 2026-12-31
+
+First version in git.
+
+- Fixed: ripples about three cells long grew by themselves in fast, thin air and showed as stripes ahead of the part.
+- Measured links between angle, wind speed, size, forces and wake frequency in ten cases: [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
+- Solver rules and the reasons for them: [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md).
+
+## 0.6.0 · 2026-12-30
+
+- New Deflection field: where the part pushes air off its path, and which way.
+- Box faces retuned. Slow pressure swings still echoed in 0.5.0 and shook the wake.
+
+## 0.5.0 · 2026-12-30
+
+- Box faces are open, so pressure waves leave instead of bouncing back.
+- Air slides along the real STL surface with friction set by the Reynolds number, instead of stopping at every wall. The default Reynolds number rose from 5,000 to 200,000.
+- Flat parts get more room above and below.
+
+## 0.4.0 · 2026-12-30
+
+- Up axis can be chosen, Z by default. Solid parts load with level flow.
+- New Vortices field, and a pressure scale that shows weak wakes.
+- The part can be turned live by up to 90° each way while the air keeps moving.
+
+## 0.3.0 · 2026-12-30
+
+- Much thinner air: jets break up and wakes swirl.
+- Outside air speed for a sealed inlet. It starts still.
+- Trails take the color of the chosen field and gather where speed and pressure change.
+- Warning when an opening is too narrow for the grid.
+
+## 0.2.0 · 2026-12-30
+
+- Closed STL files keep their real holes, bores and wall thickness. Before, walls grew by about 1.44 cells and narrow holes closed.
+- Openings are found on CAD parts with real walls, not only on open mesh edges.
+- New Sealed inlet mode: the inside and the air outside in one simulation.
+- Real air speed in km/h converts the readings to m/s and Pa.
+
+## 0.1.0 · 2026-12-30
+
+First working simulator: 3D lattice Boltzmann flow on WebGPU, written in Blood, with STL import, sphere, pipe and cylinder presets, external and internal flow, adaptive refinement and section views.
+
+## 0.0.0 · 2026-12-29
+
+The [original plan](2_5d_coupled_slice_flow_simulator_plan.md), for coupled 2D slices. The simulator became fully 3D instead.

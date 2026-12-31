@@ -13,7 +13,9 @@ Lengths are in base grid cells and times in base steps unless noted. "Wind" is t
 | `src/wgsl_emit.blood` | All WebGPU shaders: solver, refinement, particles and views |
 | `src/main.blood` | WebAssembly exports and the native command line |
 | `src/effects.blood`, `src/verifier.blood` | Effect interfaces and field checks |
-| `web/index.html`, `web/host.js` | The page, the geometry worker and the frame loop |
+| `web/index.html`, `web/host.js` | The page, the geometry worker, the frame loop, the sequencer and the port readings |
+| `tests/` | Blood tests for geometry, solver and shaders; `sequencer.mjs` for the pulse shapes |
+| `CHANGELOG.md` | Version history. Add an entry and a git tag `vX.Y.Z` with each version |
 
 **The page takes its shaders from `dist/flow_sim.wasm`.** Editing `dist/wgsl/*.wgsl` changes nothing. Rebuild the WebAssembly after every shader change.
 
@@ -115,6 +117,8 @@ Outlets are metered two cells inside the mouth: air flowing back in reaches the 
 
 - **Deflection** is the speed across the flow axis. It is hidden below about 2% of the wind (4% of the full-color speed in external flow).
 - **Vortices** uses the Q criterion, so shear along walls does not count.
+- **Turbulence** is the size of the curl. The code still calls it vorticity. Steady shear along walls counts too.
+- **Source** colors only the trails; volume and sections show speed. A trail carries its inlet's number in `w`, as brightness + 2 × number. The colors are in `SOURCE` (particle shader) and `sources` (`host.js`); change both.
 - Trails gather where speed or pressure changes, where pressure has built up (pressure view), or where air is deflected (deflection view).
 
 ## Mistakes not to repeat
@@ -127,5 +131,7 @@ Outlets are metered two cells inside the mouth: air flowing back in reaches the 
 
 - Treat results as qualitative. Away from walls the air behaves like a Reynolds number from a few hundred to a few thousand, whatever is set; the panel shows the value.
 - Stall angles and drag are estimates.
+- Pulses are smooth and weak next to a real exhaust valve, whose first burst is close to a shock wave. The gas has one temperature. Only the front of a speaker cone moves air.
+- Several inlets, pulses and port readings run on the GPU only. The Blood tests cover their geometry, not their flow.
 - Automated checks ran in Chromium. The page is used in Firefox but has no automated check there.
 - Nothing in the page measures forces or finds frequencies by itself yet. The port readings show curves only.
