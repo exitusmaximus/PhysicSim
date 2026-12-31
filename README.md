@@ -8,13 +8,15 @@ The browser runs a D3Q19 lattice Boltzmann simulation on WebGPU. Blood compiles 
 
 ## Run
 
-From the repository root, serve the included build on loopback.
+Open **https://exitusmaximus.github.io/PhysicSim/** in a WebGPU browser. Nothing to install, and STL files stay on your computer.
+
+To run it locally, serve the included build on loopback from the repository root.
 
 ```sh
 python3 -m http.server 8080 --bind 127.0.0.1
 ```
 
-Open `http://127.0.0.1:8080/web/` in a WebGPU browser. The sphere starts in external flow. Select **Venturi pipe** for internal flow, **Cylinder** for crossflow, or **Load STL** for a binary or ASCII mesh.
+Then open `http://127.0.0.1:8080/web/`. The sphere starts in external flow. Select **Venturi pipe** for internal flow, **Cylinder** for crossflow, or **Load STL** for a binary or ASCII mesh.
 
 - **Up axis** picks the STL axis that points up on screen, Z by default. It only turns the view; **Flow axis** sets where the air goes. An STL without ports that would be blown along the up axis loads with level flow instead.
 - **Rotate part** turns the part by up to 90° each way about the fixed STL axes, first X, then Y, then Z. The enclosure refits at every step while the air keeps moving. Ports turn with the part. Each step carries the flow over at base-cell detail, so small eddies need a moment to form again. Loading a part or choosing a preset resets the angles.
