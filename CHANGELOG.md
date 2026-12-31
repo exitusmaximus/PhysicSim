@@ -2,6 +2,11 @@
 
 Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
 
+## 0.15.1 · 2026-12-31
+
+- Cells, walls and Reynolds number are always visible in the Air box.
+- Reloading the page starts with the default settings. Firefox used to keep the last ones, so it could still open with fine walls.
+
 ## 0.15.0 · 2026-12-31
 
 - Runs start with coarse walls. Fine cells are a choice under Accuracy and speed.

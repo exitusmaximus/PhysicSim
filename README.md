@@ -47,7 +47,7 @@ Drag to pan and scroll to zoom. Point or tap to read speed, turbulence and relat
 <details>
 <summary><b>Adaptive refinement</b></summary>
 
-A run starts with **Walls: Coarse**, which uses only the base grid. It follows the same rules as fine walls and is faster, but wakes come out up to about 15% narrower than on a very fine grid. **Fine cells**, under **Accuracy and speed**, uses up to 1024 blocks. Turn on **Refined blocks** to see their outlines and the active count. Each block covers up to 4 × 4 × 4 base cells with 8 × 8 × 8 fine cells. The budget limits memory usage.
+A run starts with **Walls: Coarse**, which uses only the base grid. It follows the same rules as fine walls and is faster, but wakes come out up to about 15% narrower than on a very fine grid. **Fine cells** uses up to 1024 blocks. Turn on **Refined blocks** to see their outlines and the active count. Each block covers up to 4 × 4 × 4 base cells with 8 × 8 × 8 fine cells. The budget limits memory usage.
 
 Every 24 base steps, WebGPU ranks blocks using distance to the STL, local velocity differences and rotation in the downstream wake. Active blocks get a small preference to avoid repeated switching. Quiet regions return to the base resolution. The solver keeps distributions only for the base grid and a fixed pool of fine blocks.
 

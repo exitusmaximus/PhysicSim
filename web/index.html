@@ -190,13 +190,10 @@
           <div class="range" id="windRow"><div class="row"><label for="wind">Wind outside</label><output id="windVal" for="wind"></output></div><input id="wind" type="range" min="0" max="0.1" step="0.005" value="0" title="Air flowing past the part. 0 is still air"></div>
           <label class="row" id="axisRow">Wind along<select id="axis"><option value="0">+X</option><option value="3">−X</option><option value="1">+Y</option><option value="4">−Y</option><option value="2" selected>+Z</option><option value="5">−Z</option></select></label>
           <div id="effective" hidden></div>
-          <details>
-            <summary>Accuracy and speed</summary>
-            <div class="range" id="gridRow"><div class="row"><label for="grid">Cells along the box</label><output id="gridVal" for="grid">96</output></div><input id="grid" type="range" min="24" max="160" step="8" value="96"></div>
-            <label class="row">Walls<select id="budget"><option value="0" selected>Coarse</option><option value="1024">Fine cells · slower</option></select></label>
-            <label class="row">Reynolds number<input type="number" id="re" min="5" max="10000000" value="200000" required></label>
-            <div id="gridNote"></div>
-          </details>
+          <div class="range" id="gridRow"><div class="row"><label for="grid">Cells along the box</label><output id="gridVal" for="grid">96</output></div><input id="grid" type="range" min="24" max="160" step="8" value="96"></div>
+          <label class="row">Walls<select id="budget"><option value="0" selected>Coarse</option><option value="1024">Fine cells · slower</option></select></label>
+          <label class="row">Reynolds number<input type="number" id="re" min="5" max="10000000" value="200000" required></label>
+          <div class="muted" id="gridNote"></div>
         </section>
         <fieldset id="timing" hidden>
           <section>

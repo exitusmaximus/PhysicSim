@@ -1478,6 +1478,12 @@ async function boot() {
   device = await adapter.requestDevice({ requiredFeatures: ["shader-f16"].filter(f => adapter.features.has(f)), requiredLimits: { maxBufferSize, maxStorageBufferBindingSize } });
   device.addEventListener("uncapturederror", e => fail(e.error));
   device.lost.then(() => fail(Error("WebGPU device lost. Reload the page to restart.")));
+  // Firefox keeps the last choices over a reload. Start from the defaults instead.
+  for (const e of document.querySelectorAll("input:not([type=file]), select")) {
+    if (e.options) e.selectedIndex = Math.max(0, [...e.options].findIndex(o => o.defaultSelected));
+    else if (e.type === "checkbox") e.checked = e.defaultChecked;
+    else e.value = e.defaultValue;
+  }
   canvas = $("view");
   ctx = canvas.getContext("webgpu");
   format = navigator.gpu.getPreferredCanvasFormat();
