@@ -16,6 +16,9 @@ pub struct SimState {
     params: LbmParams
     narrowing: f32
     inlet_cells: Vec<u32>
+    /// Further inlets and closed ports of a sealed inlet, one bit per port.
+    inlets: u32
+    closed_ports: u32
 }
 
 priv fn axis_from_u32(axis: u32) -> FlowAxis {
@@ -81,13 +84,15 @@ priv fn select_ports(openings: [Opening], inlet: u32, outlet: u32) -> (u32, u32)
 priv const MAX_PORT_SPEED: f32 = 0.1
 
 /// How many times faster the air leaves than it enters, from the port areas (at least 1).
-priv fn port_narrowing(mode: FlowMode, openings: [Opening], inlet_id: u32, outlet_id: u32) -> f32 {
+/// Pulsed inlets take turns, so only the largest counts.
+priv fn port_narrowing(mode: FlowMode, openings: [Opening], inlet_id: u32, outlet_id: u32, inlets: u32, closed_ports: u32, pulsed: bool) -> f32 {
     if mode == .External { return 1.0 }
     let inlet: f32 = 0.0
     let outlet: f32 = 0.0
     for i in 0..openings.len() {
         let op = openings[i]
-        if op.id == inlet_id { inlet = op.area }
+        if mode == .Fan && has_port(closed_ports, op.id) { continue }
+        if op.id == inlet_id || (mode == .Fan && has_port(inlets, op.id)) { inlet = if pulsed { std.f32.max(inlet, op.area) } else { inlet + op.area } }
         else if mode == .Fan || op.id == outlet_id { outlet += op.area }
     }
     if outlet > 0.0 { std.f32.max(inlet / outlet, 1.0) } else { 1.0 }
@@ -120,6 +125,9 @@ priv fn build_state_from_tris(
     reynolds: f32,
     enclosure: f32 = 1.0,
     turn: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    inlets: u32 = 0,
+    closed_ports: u32 = 0,
+    pulsed: bool = false,
 ) -> SimState fails { SimError } {
     let (shifted, domain, dims) = build_domain_for_stl(raw_tris, mode, padding, max_axis_cells, axis, enclosure)?
     let openings = detect_openings(shifted)
@@ -144,7 +152,7 @@ priv fn build_state_from_tris(
         fail SimError { code: 23, detail: openings.len() }
     }
     let (inlet_id, outlet_id) = select_ports(openings, inlet_id_req, outlet_id_req)
-    let vox = voxelize_mesh(shifted, domain, dims, mode, openings, inlet_id, outlet_id)
+    let vox = voxelize_mesh(shifted, domain, dims, mode, openings, inlet_id, outlet_id, [], inlets, closed_ports)
     let inlet_cells = collect_inlet_cells(vox.cell_type)?
     let field = LbmField.new(move vox)
     let inlet_dir = choose_inlet_dir(mode, openings, inlet_id)
@@ -158,7 +166,7 @@ priv fn build_state_from_tris(
             }
         }
     }
-    let narrowing = port_narrowing(mode, openings, inlet_id, outlet_id)
+    let narrowing = port_narrowing(mode, openings, inlet_id, outlet_id, inlets, closed_ports, pulsed)
     // The lattice is only accurate well below its speed of sound, also in the narrower port.
     // A higher setting is a deliberate choice, so it may be reached there but not exceeded.
     let u_max = std.f32.max(MAX_PORT_SPEED, u_inlet) / narrowing
@@ -181,6 +189,8 @@ priv fn build_state_from_tris(
         params
         narrowing
         inlet_cells
+        inlets
+        closed_ports
     }
 }
 
@@ -314,6 +324,9 @@ pub fn sim_rebuild(
     turn_x: f32 = 0.0,
     turn_y: f32 = 0.0,
     turn_z: f32 = 0.0,
+    inlets: u32 = 0,
+    closed_ports: u32 = 0,
+    pulsed: u32 = 0,
 ) -> i32 {
     let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
     let pad = DomainPadding { upstream: pad_up, downstream: pad_dn, lateral: pad_lat }
@@ -322,7 +335,7 @@ pub fn sim_rebuild(
         raw_copy.push(st.raw_tris[i])
     }
     let rc: i32 = try {
-        st = build_state_from_tris(move raw_copy, axis_from_u32(axis), mode_from_u32(mode), max_axis_cells.to_u64(), pad, inlet_id, outlet_id, u_inlet, reynolds, enclosure, Vec3 { x: turn_x, y: turn_y, z: turn_z })?
+        st = build_state_from_tris(move raw_copy, axis_from_u32(axis), mode_from_u32(mode), max_axis_cells.to_u64(), pad, inlet_id, outlet_id, u_inlet, reynolds, enclosure, Vec3 { x: turn_x, y: turn_y, z: turn_z }, inlets, closed_ports, pulsed != 0)?
         0
     } catch {
         e => -(e.code.to_i32())
@@ -418,13 +431,13 @@ pub fn sim_get_opening_count(handle: u64) -> u32 {
 @export("sim_copy_openings")
 pub fn sim_copy_openings(handle: u64, mut out: [f32]) -> i32 {
     let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
-    let need = st.openings.len() * 8
+    let need = st.openings.len() * 9
     let rc: i32 = if out.len() < need {
         -2
     } else {
         for i in 0..st.openings.len() {
             let op = st.openings[i]
-            let b = i * 8
+            let b = i * 9
             out[b] = op.id.to_f32()
             out[b + 1] = op.centroid.x
             out[b + 2] = op.centroid.y
@@ -433,6 +446,7 @@ pub fn sim_copy_openings(handle: u64, mut out: [f32]) -> i32 {
             out[b + 5] = op.normal.y
             out[b + 6] = op.normal.z
             out[b + 7] = op.radius
+            out[b + 8] = op.area
         }
         need.to_i32()
     }
@@ -489,6 +503,14 @@ pub fn sim_copy_cell_type(handle: u64, mut out: [u32]) -> i32 {
     rc
 }
 
+@export("sim_copy_mouths")
+pub fn sim_copy_mouths(handle: u64, mut out: [u32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let rc = copy_u32_slice(st.field.mouth, mut out)
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
 // Low 3 bits are the boundary condition, then 8 bits of wet children, a wall flag
 // and the direction of the nearest surface.
 // The mask stays fixed even when a block retires, so its physical volume never changes.
@@ -503,7 +525,7 @@ pub fn sim_copy_amr_cells(handle: u64, mut out: [u32]) -> i32 {
         let dual = GridDims { nx: d.nx * 2, ny: d.ny * 2, nz: d.nz * 2 }
         let domain = st.field.domain
         domain.h *= 0.5
-        let fine = voxelize_mesh(st.shifted_tris, domain, dual, st.mode, st.openings, st.inlet_id, st.outlet_id, st.field.cell_type)
+        let fine = voxelize_mesh(st.shifted_tris, domain, dual, st.mode, st.openings, st.inlet_id, st.outlet_id, st.field.cell_type, st.inlets, st.closed_ports)
         for i in 0..n {
             let ct = st.field.cell_type[i]
             // Inlet, outlet and open boundary reservoirs run at the coarse time step.

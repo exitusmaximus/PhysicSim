@@ -22,6 +22,7 @@ Package {
             "sim_get_inlet_cell_count",
             "sim_copy_inlet_cells",
             "sim_copy_cell_type",
+            "sim_copy_mouths",
             "sim_copy_amr_cells",
             "sim_copy_moments",
             "sim_copy_f_src",

@@ -155,6 +155,7 @@ pub struct LbmField {
     cell_type: Vec<u32>
     sdf: Vec<f32>
     wall: Vec<u32>
+    mouth: Vec<u32>
     f_src: Vec<f32>
     f_dst: Vec<f32>
     rho: Vec<f32>
@@ -173,6 +174,7 @@ pub fn LbmField.new(move vox: VoxelGrid) -> LbmField {
         cell_type: move vox.cell_type
         sdf: move vox.sdf
         wall: move vox.wall
+        mouth: move vox.mouth
         f_src: Vec.filled(f_len, 0.0)
         f_dst: Vec.filled(f_len, 0.0)
         rho: Vec.filled(n, 1.0)

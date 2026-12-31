@@ -4,6 +4,29 @@ const TRAIL = 40, PARTICLES = 6144, SUBSTEPS = 3, REGRID_STEPS = 24, MAX_BLOCKS 
 const axes = ["YZX", "ZXY", "XYZ"];
 const padding = mode => [[1.5, 1.75, 0.75], [0.08, 0.08, 0.08], [0.5, 0.5, 0.5]][mode];
 
+// Numbers per port from the worker: id, center, outward normal, radius, area.
+const PORT = 9, SLOTS = 16, WINDOW = 256;
+// One color per inlet, the same as SOURCE in the particle shader. Inlets after the eighth share gray.
+const sources = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263", "#9bacbf"];
+const sourceColor = slot => sources[Math.min(slot, 8)];
+
+// Strength of an inlet at time t, counted in columns of its sequencer row. Neighboring active columns
+// make one pulse. Without a gap, a push holds steady and a push-pull is a pure tone.
+function signal(on, t, width, pull) {
+  const n = on.length;
+  if (on.every(Boolean)) return pull ? Math.sin(2 * Math.PI * t / n) : 1;
+  let best = 0;
+  for (let i = 0; i < n; i++) {
+    if (!on[i] || on[(i + n - 1) % n]) continue;
+    let run = 1;
+    while (on[(i + run) % n]) run++;
+    const x = (((t - i) % n + n) % n) / (run * width);
+    const v = x < 1 ? Math.sin((pull ? 2 : 1) * Math.PI * x) : 0;
+    if (Math.abs(v) > Math.abs(best)) best = v;
+  }
+  return best;
+}
+
 function geometryWorker() {
   const ready = WebAssembly.instantiateStreaming(fetch("../dist/flow_sim.wasm", { cache: "no-cache" }), {});
   let wasm, sim;
@@ -54,18 +77,19 @@ function geometryWorker() {
       } else if (preset != null) {
         rc = wasm.sim_load_preset(sim, preset, ...args(), ...params());
       } else {
-        rc = wasm.sim_rebuild(sim, ...args(), c.inPort, c.outPort, ...params(), c.turnX, c.turnY, c.turnZ);
+        rc = wasm.sim_rebuild(sim, ...args(), c.inPort, c.outPort, ...params(), c.turnX, c.turnY, c.turnZ, c.inlets, c.closed, c.drive);
       }
       if (rc === -23) throw Error("This mode needs at least two open ports.");
-      if (rc === -24) throw Error("No connected flow path. Choose another port pair or increase grid resolution.");
+      if (rc === -24) throw Error("No connected flow path. Choose other ports or increase grid resolution.");
       if (rc === -40) throw Error("Too many cells for the GPU. Reduce the grid resolution.");
       if (rc) throw Error("Unable to load this geometry. Check the STL for missing or invalid triangles.");
       wasm.sim_set_wind(sim, c.wind);
       const n = wasm.sim_get_field_len(sim);
       const arrays = {
         info: copy(wasm.sim_get_domain_info, 23),
-        ports: copy(wasm.sim_copy_openings, wasm.sim_get_opening_count(sim) * 8),
+        ports: copy(wasm.sim_copy_openings, wasm.sim_get_opening_count(sim) * PORT),
         mesh: copy(wasm.sim_copy_mesh_verts, wasm.sim_get_mesh_vertex_count(sim) * 6),
+        mouths: copy(wasm.sim_copy_mouths, n, Uint32Array),
         inlets: copy(wasm.sim_copy_inlet_cells, wasm.sim_get_inlet_cell_count(sim), Uint32Array),
         cells: copy(c.budget ? wasm.sim_copy_amr_cells : wasm.sim_copy_cell_type, n, Uint32Array),
         f: live ? new Float32Array() : copy(wasm.sim_copy_f_src, wasm.sim_get_f_len(sim)),
@@ -112,7 +136,7 @@ async function buildPipelines(shaders) {
   await Promise.all([
     compute("lbm"), compute("vorticity"), compute("particle_step"),
     ...["score", "regrid", "remap", "advance_half", "advance_full", "restrict_cells"].map(k => compute(k, "lbm", k)),
-    compute("detail_fields", "vorticity", "detail_fields"),
+    compute("detail_fields", "vorticity", "detail_fields"), compute("measure", "vorticity", "measure"),
     compute("carry", "lbm", "carry"), compute("carry_trails", "particle_step", "carry_trails"),
     compute("sample_point", "volume_render", "sample_point"),
     render("solid", "mesh", "triangle-list", true), render("shell", "mesh", "triangle-list"),
@@ -121,16 +145,17 @@ async function buildPipelines(shaders) {
   ]);
 }
 
-function domainLines(info, ports, internal) {
+function domainLines(info, ports, internal, inlets, closed) {
   const lines = [];
   const corners = Array.from({ length: 8 }, (_, i) => [0, 1, 2].map(j => i & (1 << j) ? info[j] : 0));
   const edge = [0.21, 0.33, 0.45];
   corners.forEach((start, i) => {
     for (const bit of [1, 2, 4]) if (!(i & bit)) lines.push(...start, ...edge, ...corners[i + bit], ...edge);
   });
-  if (internal) for (let i = 0; i < ports.length; i += 8) {
-    const [id, x, y, z, nx, ny, nz, radius] = ports.subarray(i, i + 8);
-    const col = id === info[16] ? [0.38, 0.95, 0.81] : id === info[17] ? [1, 0.55, 0.29] : edge;
+  if (internal) for (let i = 0; i < ports.length; i += PORT) {
+    const [id, x, y, z, nx, ny, nz, radius] = ports.subarray(i, i + PORT);
+    const slot = inlets.indexOf(id);
+    const col = internal === 2 ? slot >= 0 ? rgb(sourceColor(slot)) : hasPort(closed, id) ? edge : [0.92, 0.95, 0.98] : id === info[16] ? [0.38, 0.95, 0.81] : id === info[17] ? [1, 0.55, 0.29] : edge;
     const a = Math.abs(nz) < 0.9 ? [-ny, nx, 0] : [0, -nz, ny];
     const [u, v, w] = a.map(k => k / Math.hypot(...a));
     const point = t => {
@@ -142,8 +167,12 @@ function domainLines(info, ports, internal) {
   return new Float32Array(lines);
 }
 
+const hasPort = (set, id) => id < 32 && (set >>> id & 1) === 1;
+const bits = x => x ? (x & 1) + bits(x >> 1) : 0;
+const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+
 function upload(data) {
-  const { dims, info, cells, ports, mesh, inlets } = data;
+  const { dims, info, cells, ports, mesh, inlets, mouths: mouthOf } = data;
   const [nx, ny, nz] = dims, [lx, ly, lz, h] = info;
   const resources = [];
   function buffer(label, source, usage = GPUBufferUsage.STORAGE, extraBytes = 0) {
@@ -169,14 +198,17 @@ function upload(data) {
   const blockCount = groups[0] * groups[1] * groups[2];
   const capacity = Math.min(data.config.budget, blockCount, MAX_BLOCKS);
   const fineCells = 512 * capacity;
-  const sim = new Float32Array(26), ints = new Uint32Array(sim.buffer);
+  const sim = new Float32Array(28 + 4 * SLOTS), ints = new Uint32Array(sim.buffer);
   const views = new Float32Array(56), flags = new Uint32Array(views.buffer);
   const speed = info[14], dir = info.subarray(10, 13);
   const wind = [speed, 0, data.config.wind][data.config.mode];
   // Offer the openings as starting points for trails too, so the flow inside is visible.
   const seeds = Array.from(inlets), mouths = [];
-  if (data.config.mode !== 1) for (let p = 0; p < ports.length; p += 8) {
-    const [, x, y, z, u, v, w, radius] = ports.subarray(p, p + 8);
+  const inletPorts = data.config.mode === 2 ? [...new Set(Array.from(inlets, i => mouthOf[i] - 1))].sort((a, b) => a - b) : [];
+  if (inletPorts.length > SLOTS) throw Error("At most " + SLOTS + " inlets can blow at once.");
+  if (inletPorts.length) for (const i of inlets) cells[i] |= inletPorts.indexOf(mouthOf[i] - 1) << 12;
+  if (data.config.mode !== 1) for (let p = 0; p < ports.length; p += PORT) {
+    const [, x, y, z, u, v, w, radius] = ports.subarray(p, p + PORT);
     for (let i = 0; i < cells.length; i++) {
       if ((cells[i] & 7) !== 0) continue;
       const a = (i % nx + 0.5) * h - x, b = (Math.floor(i / nx) % ny + 0.5) * h - y, c = (Math.floor(i / nx / ny) + 0.5) * h - z;
@@ -194,6 +226,8 @@ function upload(data) {
   ints[22] = +!!data.config.mode;
   sim[23] = wind;
   sim[25] = info[22];
+  sim.set([...dir, speed], 28);
+  inletPorts.forEach((id, slot) => sim.set([...ports.subarray(id * PORT + 4, id * PORT + 7)].map(x => -x), 28 + 4 * slot));
   const params = buffer("simulation", sim, uniform), view = buffer("camera", views, uniform);
   const bytes = cells.length * 19 * 4;
   const f = buffer("distributions A", data.live ? bytes : data.f), g = buffer("distributions B", bytes);
@@ -231,7 +265,39 @@ function upload(data) {
   const detail = texture("fine fields", capacity ? [80, 80, 10 * Math.ceil(capacity / 64)] : [1, 1, 1]);
   const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
   const trails = buffer("trails", PARTICLES * TRAIL * 16);
-  const lines = domainLines(info, ports, data.config.mode);
+  const lines = domainLines(info, ports, data.config.mode, inletPorts, data.config.closed);
+  // Every open port of a sealed inlet is metered: inlets where they blow, outlets two cells inside,
+  // since air drawn back in reaches the mouth itself from all sides.
+  const meters = [];
+  if (data.config.mode === 2) for (let p = 0; p < ports.length; p += PORT) {
+    const id = ports[p];
+    if (!hasPort(data.config.closed, id)) meters.push({ id, slot: inletPorts.indexOf(id), area: 0, normal: ports.subarray(p + 4, p + 7), cells: [], flow: [], pressure: [] });
+  }
+  for (let i = 0; meters.length && i < cells.length; i++) {
+    const m = mouthOf[i] && (cells[i] & 7) !== 1 && meters.find(m => m.id === mouthOf[i] - 1);
+    if (!m) continue;
+    const size = m.normal.map(Math.abs), axis = size.indexOf(Math.max(...size));
+    const inside = m.slot < 0 ? i - 2 * Math.sign(m.normal[axis]) * [1, nx, nx * ny][axis] : i;
+    const at = (cells[inside] & 7) === 1 ? i : inside;
+    if (m.cells.includes(at)) continue;
+    m.cells.push(at);
+    m.area += (bits(cells[at] >> 3 & 255) / 8 || 1) * h * h / size[axis];
+  }
+  // The grid rounds each opening to whole cells. Make up for it, so that equal ports deliver equal air.
+  for (const m of meters) {
+    const real = ports[PORT * m.id + 8] / Math.max(...m.normal.map(Math.abs));
+    m.trim = Math.max(0.8, Math.min(1.25, real / m.area)) || 1;
+    if (m.slot >= 0) sim[31 + 4 * m.slot] = speed * m.trim;
+  }
+  const meterData = new Float32Array(5 * Math.max(1, meters.length)), meterInts = new Uint32Array(meterData.buffer);
+  const meterCells = [];
+  meters.forEach((m, i) => {
+    meterData.set(m.normal, 5 * i);
+    meterInts.set([meterCells.length, meterCells.length + m.cells.length], 5 * i + 3);
+    meterCells.push(...m.cells);
+  });
+  const record = buffer("record", WINDOW * 8 * Math.max(1, meters.length), GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+  const recordRead = buffer("record readback", record.size, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
   const stride = Math.max(2, Math.round(Math.cbrt(info[15] / 550))), start = Math.floor(stride / 2);
   const samples = [];
   for (let z = start; z < nz; z += stride) for (let y = start; y < ny; y += stride) for (let x = start; x < nx; x += stride) {
@@ -263,9 +329,10 @@ function upload(data) {
     device.queue.submit([enc.finish()]);
     this.step = from.step;
     this.back = from.back;
+    this.cycle = from.cycle;
   }
   return {
-    types, trails, pivot, carryOver, info, wind, dims, groups, capacity, grid, stats, moments, inletCell: inlets[inlets.length >> 1], stages, step: 0, sim, ints, params, view, views, flags,
+    types, trails, pivot, carryOver, info, wind, dims, groups, capacity, grid, stats, moments, inletCell: inlets[inlets.length >> 1], stages, step: 0, cycle: 0, inletPorts, meters, record, recordRead, seen: -1, sim, ints, params, view, views, flags,
     mesh: buffer("mesh", mesh, GPUBufferUsage.VERTEX), vertices: mesh.length / 6,
     lines: buffer("domain", lines, GPUBufferUsage.VERTEX), lineCount: lines.length / 6, vectorCount: samples.length,
     score: capacity && bind("score", params, types, null, null, moments, grid),
@@ -273,6 +340,7 @@ function upload(data) {
     vorticity: bind("vorticity", params, types, moments, fields),
     detail_fields: capacity && bind("detail_fields", params, types, moments, null, address, grid, detail),
     particle_step: bind("particle_step", params, types, moments, address, buffer("inlets", new Uint32Array(seeds)), trails),
+    measure: meters.length && bind("measure", params, types, moments, null, null, null, null, buffer("meters", meterData), buffer("meter cells", new Uint32Array(meterCells)), record),
     volume: bind("volume", view, fields, sampler, grid, detail),
     point, sample_point: bind("sample_point", view, fields, sampler, grid, detail, point),
     solid: bind("solid", view), shell: bind("shell", view), line: bind("line", view, grid),
@@ -422,6 +490,11 @@ function sectionView(section, aspect) {
 // The entered speed is that of the air outside. When that is still, it is the speed whose ram
 // pressure equals the measured inlet pressure, static plus dynamic.
 function realScale() {
+  if (config.drive && config.mode === 2) {
+    // Pulses run on real time, so the speed of sound fixes the scale.
+    const speed = soundSpeed() / 0.57735;
+    return { inlet: scene.info[14] * speed, speed, pressure: airDensity() * speed * speed, curl: speed / (scene.info[3] / 1000) };
+  }
   const kmh = +$("real").value;
   if (!(kmh > 0) || !$("real").validity.valid) return null;
   const u = scene.info[14], back = config.mode ? Math.max(0, scene.back ?? 0) : 0;
@@ -449,10 +522,12 @@ function updateView() {
     camera.fit = 0;
   }
   const volume = $("volume").checked, iso = $("iso").checked, mesh = $("mesh").value;
-  const field = +$("field").value;
-  const max = [views[39], speed * (config.mode ? 2 : 1), config.mode ? Math.max(speed * speed * info[20] ** 2, 1.2 * (scene.back ?? 0), scene.wind ** 2) : 1.5 * speed * speed, , speed * (config.mode ? 1 : 0.5)][field] ?? speed * (config.mode ? 2 : 1);
+  // The source view colors only the trails. Its other colors show speed.
+  const chosen = +$("field").value, field = chosen === 5 ? 0 : chosen, bySource = chosen === 5 && !section;
+  const pulsed = config.mode === 2 && config.drive;
+  const max = [views[39], speed * (config.mode ? 2 : 1), pulsed ? 0.6 * speed : config.mode ? Math.max(speed * speed * info[20] ** 2, 1.2 * (scene.back ?? 0), scene.wind ** 2) : 1.5 * speed * speed, , speed * (config.mode ? 1 : 0.5)][field] ?? speed * (config.mode ? 2 : 1);
   views[35] = max;
-  flags.set([section ? 2 : volume, iso, field, TRAIL], 44);
+  flags.set([section ? 2 : volume, iso, chosen, TRAIL], 44);
   if (section) sectionView(section, width / height);
   else orbitView(width / height);
   views.set([scene.wind || speed, +$("threshold").value, +$("opacity").value, mesh === "solid" ? 1 : mesh === "glass" ? 0.2 : 0], 48);
@@ -468,13 +543,16 @@ function updateView() {
     return +(max * unit * (field ? x * Math.abs(x) : x)).toPrecision(3);
   };
   $("realNote").hidden = !real;
-  if (real) $("realNote").textContent = config.mode === 2 && scene.wind
+  $("real").disabled = !!pulsed;
+  if (real) $("realNote").textContent = pulsed
+    ? "Set by the gas temperature: the air enters at up to " + +real.inlet.toPrecision(2) + " m/s, " + Math.round(100 * info[14] / 0.57735) + "% of the speed of sound"
+    : config.mode === 2 && scene.wind
     ? "Air outside. The source blows in at " + +(real.inlet * 3.6).toPrecision(2) + " km/h"
     : config.mode
     ? "Ram pressure " + Math.round(0.6 * (+$("real").value / 3.6) ** 2) + " Pa pushes air in at " + +(real.inlet * 3.6).toPrecision(2) + " km/h"
     : "Wind speed around the part";
   if (real) $("realNote").textContent += ". Converts the numbers; the flow picture stays the same.";
-  $("quantity").textContent = [real ? "Speed · m/s" : "Speed · cells/step", "Vorticity · 1/" + (real ? "s" : "step") + " · √ scale",
+  $("quantity").textContent = [real ? "Speed · m/s" : "Speed · cells/step", "Turbulence · 1/" + (real ? "s" : "step") + " · √ scale",
     (real ? "Relative pressure · Pa" : "Relative pressure · lattice units") + " · √ scale", "Vortex strength · 1/" + (real ? "s" : "step") + " · √ scale"][field];
   $("low").textContent = value(0);
   $("mid").textContent = value(0.5);
@@ -486,6 +564,8 @@ function updateView() {
     $("mid").textContent = "sideways";
     $("high").textContent = "+" + up;
   }
+  if (bySource) $("quantity").textContent = "Trails colored by the inlet they came from";
+  $("legend").classList.toggle("plain", bySource);
   $("legend").classList.toggle("deflection", field === 4);
   $("legend").classList.toggle("vorticity", field === 1 || field === 3);
   $("legend").classList.toggle("pressure", field === 2);
@@ -499,6 +579,7 @@ function frame() {
   if (stopped) return;
   const s = scene;
   if (s && (playing || dirty)) {
+    if (playing) drive(s);
     if (dirty) updateView();
     const enc = device.createCommandEncoder();
     const regrid = s.capacity && (!s.ready || (playing && s.step > 0 && s.step % REGRID_STEPS === 0));
@@ -538,6 +619,7 @@ function frame() {
       dispatch("vorticity", ...s.groups);
       if (s.capacity) dispatch("detail_fields", 16, s.capacity);
       if (playing) dispatch("particle_step", Math.ceil(PARTICLES / 64));
+      if (playing && s.measure) dispatch("measure", s.meters.length);
       cp.end();
       if (readCount) enc.copyBufferToBuffer(s.grid, 0, s.stats, 0, 16);
       s.ready = true;
@@ -550,6 +632,8 @@ function frame() {
       cp.end();
       enc.copyBufferToBuffer(s.point, 0, s.stats, 16, 16);
     }
+    const readRecord = playing && s.measure && s.recordRead.mapState === "unmapped";
+    if (readRecord) enc.copyBufferToBuffer(s.record, 0, s.recordRead, 0, s.record.size);
     if (readInlet) enc.copyBufferToBuffer(s.moments, s.inletCell * 16, s.stats, 32, 16);
     const rp = enc.beginRenderPass({
       colorAttachments: [{ view: color.createView(), resolveTarget: ctx.getCurrentTexture().createView(),
@@ -577,6 +661,7 @@ function frame() {
     }
     rp.end();
     device.queue.submit([enc.finish()]);
+    if (readRecord) readMeters(s, s.step / SUBSTEPS - 1);
     if (readCount || sample || readInlet) {
       s.stats.mapAsync(GPUMapMode.READ).then(() => {
         const data = s.stats.getMappedRange();
@@ -601,7 +686,7 @@ function frame() {
             "Speed    " + number(speed * (real?.speed ?? 1)) + (real ? " m/s" : "") + (field === 4
               ? "\nDeflected" + number(curl * (real?.speed ?? 1)) + (real ? " m/s" : "") +
                 "\nAlong +" + axes[config.axis][liftAxis()] + " " + number(pressure * (real?.speed ?? 1)) + (real ? " m/s" : "")
-              : (field === 3 ? "\nVortex   " : "\nVorticity") + number(curl * (real?.curl ?? 1)) + (real ? " 1/s" : "") +
+              : (field === 3 ? "\nVortex   " : "\nTurbulent") + number(curl * (real?.curl ?? 1)) + (real ? " 1/s" : "") +
                 "\nPressure " + number(pressure * (real?.pressure ?? 1)) + (real ? " Pa" : ""));
         }
       }).catch(err => { if (scene === s && !stopped) fail(err); });
@@ -611,8 +696,240 @@ function frame() {
   requestAnimationFrame(frame);
 }
 
+// ---- Sequencer: when and how hard each inlet blows ----
+
+// Rows are kept per port, so they survive rebuilds. Delay is in degrees of the crank or of the cycle.
+const sequence = { kind: 4, columns: 4, rate: 3000, width: 1, celsius: 500, rows: new Map() };
+const soundSpeed = () => Math.sqrt(1.4 * 287 * (sequence.celsius + 273.15));
+const airDensity = () => 101325 / (287 * (sequence.celsius + 273.15));
+const cycleDegrees = () => sequence.kind === 4 ? 720 : 360;
+const cyclesPerSecond = () => sequence.kind ? sequence.rate / 60 / (sequence.kind / 2) : sequence.rate;
+// STL files carry no unit. CAD programs write millimeters.
+const cycleSteps = () => soundSpeed() / (0.57735 * scene.info[3] / 1000 * cyclesPerSecond());
+
+// Air speed of an inlet as a share of the inlet speed, at a point of the cycle from 0 to 1.
+function strength(row, cycle) {
+  return row.volume * signal(row.on, (cycle - row.delay / cycleDegrees()) * sequence.columns, sequence.width, config.drive === 2);
+}
+
+function drive(s) {
+  if (config.mode !== 2 || !config.drive) return;
+  s.cycle += SUBSTEPS / cycleSteps();
+  s.inletPorts.forEach((id, slot) => {
+    const row = sequence.rows.get(id);
+    s.sim[31 + 4 * slot] = s.info[14] * s.meters.find(m => m.id === id).trim * strength(row, s.cycle);
+    const at = (s.cycle - row.delay / cycleDegrees()) % 1, now = Math.floor((at + 1) % 1 * sequence.columns);
+    if (row.now !== now) {
+      row.cells[row.now]?.classList.remove("now");
+      row.cells[now]?.classList.add("now");
+      row.now = now;
+    }
+  });
+}
+
+// Inlets take turns: in the usual 1-3-4-2 order for four on a four-stroke, else evenly spread.
+function resetRows() {
+  const ids = scene.inletPorts, n = sequence.columns;
+  ids.forEach((id, i) => {
+    const row = { on: new Array(n).fill(false), delay: 0, volume: 1 };
+    if (n % ids.length === 0) row.on[(ids.length === 4 && sequence.kind === 4 ? [0, 3, 1, 2][i] : i) * n / ids.length] = true;
+    else {
+      row.on[0] = true;
+      row.delay = Math.round(cycleDegrees() * i / ids.length);
+    }
+    sequence.rows.set(id, row);
+  });
+}
+
+function buildSequencer() {
+  const ids = scene.inletPorts, table = $("sequence");
+  const shown = config.mode === 2 && !!config.drive;
+  $("timing").hidden = !shown;
+  $("timing").disabled = false;
+  if (!shown) return;
+  if (ids.some(id => sequence.rows.get(id)?.on.length !== sequence.columns) || sequence.count !== ids.length) resetRows();
+  sequence.count = ids.length;
+  table.replaceChildren();
+  const element = (tag, parent, props = {}) => Object.assign(parent.appendChild(document.createElement(tag)), props);
+  const head = element("tr", table);
+  const unit = sequence.kind ? "crank degrees" : "degrees of the cycle";
+  element("th", head, { textContent: "Inlet" });
+  element("th", head, { textContent: sequence.kind ? "Stroke" : "Step", colSpan: sequence.columns });
+  element("th", head, { textContent: "Delay °", title: "Later by this many " + unit });
+  element("th", head, { textContent: "Vol. %", title: "Air per pulse, as a share of a full pulse at the inlet speed" });
+  ids.forEach((id, slot) => {
+    const row = sequence.rows.get(id), line = element("tr", table), name = scene.names[id];
+    const label = element("th", line, { textContent: id + 1, title: name, className: "key" });
+    label.style.setProperty("--key", sourceColor(slot));
+    row.now = -1;
+    row.cells = row.on.map((on, k) => {
+      const box = element("input", element("td", line), { type: "checkbox", checked: on });
+      box.setAttribute("aria-label", name + ", " + (sequence.kind ? "stroke " : "step ") + (k + 1));
+      box.onchange = () => { row.on[k] = box.checked; showTiming(); };
+      return box;
+    });
+    for (const [key, max, scale] of [["delay", cycleDegrees(), 1], ["volume", 100, 0.01]]) {
+      const input = element("input", element("td", line), { type: "number", min: 0, max, step: "any", required: true, value: Math.round(row[key] / scale) });
+      input.setAttribute("aria-label", name + ", " + key);
+      input.onchange = () => { if (input.reportValidity()) { row[key] = input.value * scale; showTiming(); } };
+    }
+  });
+  $("kind").value = sequence.kind;
+  $("columns").value = sequence.columns;
+  $("columnsRow").hidden = !!sequence.kind;
+  $("rate").value = sequence.rate;
+  $("rateLabel").textContent = sequence.kind ? "Engine speed · rpm" : "Cycles per second · Hz";
+  $("celsius").value = sequence.celsius;
+  showTiming();
+}
+
+function showTiming() {
+  $("widthVal").value = Math.round(sequence.width * 100) + "%";
+  const steps = cycleSteps(), scale = soundSpeed() / 0.57735;
+  // Air pushed in over a cycle. Square millimeters times m/s is cm³ per second.
+  const volumes = scene.meters.filter(m => m.slot >= 0).map(m => {
+    let sum = 0;
+    for (let i = 0; i < 720; i++) sum += Math.max(0, strength(sequence.rows.get(m.id), i / 720)) / 720;
+    return +(sum * scene.info[14] * scale * m.trim * m.area / cyclesPerSecond()).toPrecision(3);
+  });
+  $("cycleNote").textContent = "A cycle takes " + +(1000 / cyclesPerSecond()).toPrecision(3) + " ms, " + Math.round(steps).toLocaleString() + " time steps. " +
+    "Air pushed in per cycle: " + volumes.map((v, i) => "port " + (scene.inletPorts[i] + 1) + " " + v + " cm³").join(", ") + ".";
+  // Shorter pulses than this are too coarse in time and as waves on the grid.
+  const short = steps / sequence.columns * Math.min(1, sequence.width) < 40;
+  $("cycleWarning").hidden = !short;
+  $("cycleWarning").textContent = "Pulses this short are too fast for the grid. Lower the rate or use a finer grid.";
+  dirty = true;
+}
+
+function sequencerControls() {
+  $("kind").onchange = e => {
+    const free = !+e.target.value;
+    if (free !== !sequence.kind) [sequence.rate, sequence.celsius] = free ? [50, 20] : [3000, 500];
+    sequence.kind = +e.target.value;
+    sequence.columns = sequence.kind || 8;
+    resetRows();
+    buildSequencer();
+  };
+  $("columns").onchange = e => {
+    if (!e.target.reportValidity()) return;
+    sequence.columns = +e.target.value;
+    resetRows();
+    buildSequencer();
+  };
+  for (const id of ["rate", "celsius"]) $(id).onchange = e => {
+    if (!e.target.reportValidity()) return;
+    sequence[id] = +e.target.value;
+    showTiming();
+  };
+  $("width").oninput = e => { sequence.width = +e.target.value; showTiming(); };
+}
+
+function showRoles() {
+  $("roles").replaceChildren(...scene.names.map((name, id) => {
+    const label = document.createElement("label"), text = document.createElement("span"), select = document.createElement("select");
+    const slot = scene.inletPorts.indexOf(id), closed = hasPort(config.closed, id);
+    label.className = "row";
+    text.className = "key";
+    text.textContent = name;
+    text.style.setProperty("--key", slot >= 0 ? sourceColor(slot) : closed ? "#405369" : "#eaf1fa");
+    select.id = "role" + id;
+    select.dataset.port = id;
+    // shortcut: roles are one bit per port, so ports after the 32nd stay outlets. Send a list if parts need more.
+    select.disabled = id > 31;
+    select.append(new Option("Inlet", "in"), new Option("Outlet", "out"), new Option("Closed", "closed"));
+    select.value = slot >= 0 ? "in" : closed ? "closed" : "out";
+    label.append(text, select);
+    return label;
+  }));
+}
+
+// ---- Meters: flow and pressure at each open port over time ----
+
+function readMeters(s, frame) {
+  s.recordRead.mapAsync(GPUMapMode.READ).then(() => {
+    const data = new Float32Array(s.recordRead.getMappedRange());
+    const n = s.meters.length;
+    // Start over rather than close up a gap, which would shift the pulses in time.
+    if (frame - s.seen > WINDOW) for (const m of s.meters) m.flow.length = m.pressure.length = 0;
+    for (let k = Math.max(s.seen + 1, frame - WINDOW + 1); k <= frame; k++) s.meters.forEach((m, i) => {
+      m.flow.push(data[2 * (k % WINDOW * n + i)]);
+      m.pressure.push(data[2 * (k % WINDOW * n + i) + 1]);
+    });
+    s.seen = frame;
+    s.recordRead.unmap();
+    const keep = 2 * meterSpan();
+    for (const m of s.meters) for (const list of [m.flow, m.pressure]) if (list.length > 2 * keep) list.splice(0, list.length - keep);
+    if (scene === s) drawMeters();
+  }).catch(err => { if (scene === s && !stopped) fail(err); });
+}
+
+// Frames averaged for the figures: a whole cycle, so that pulses do not make them wander.
+const meterSpan = () => Math.max(2, Math.round((config.drive ? cycleSteps() : 1500) / SUBSTEPS));
+
+function buildMeters() {
+  $("meters").hidden = !scene.meters.length;
+  $("meterRows").replaceChildren(...scene.meters.map(m => {
+    const row = document.createElement("div"), head = document.createElement("div"), name = document.createElement("span");
+    const color = m.slot >= 0 ? sourceColor(m.slot) : "#eaf1fa";
+    m.color = color;
+    m.text = document.createElement("span");
+    m.canvas = document.createElement("canvas");
+    head.className = "row";
+    name.className = "key";
+    name.style.setProperty("--key", color);
+    name.textContent = scene.names[m.id].split(" · ")[0] + (m.slot >= 0 ? " in" : " out");
+    m.text.className = "mono";
+    head.append(name, m.text);
+    row.append(head, m.canvas);
+    m.canvas.onpointermove = e => { meterAt = e.offsetX / m.canvas.clientWidth; drawMeters(); };
+    m.canvas.onpointerleave = () => { meterAt = null; drawMeters(); };
+    return row;
+  }));
+}
+
+let meterAt = null;
+
+function drawMeters() {
+  const meters = scene.meters, real = realScale(), span = meterSpan(), pressure = $("meterField").value === "pressure";
+  if (!meters.length || !meters[0].flow.length) return;
+  // Square millimeters times m/s is a thousandth of a liter per second.
+  const flowOf = (m, u) => (m.slot >= 0 ? -u : u) * (real ? real.speed * m.area / 1000 : 1);
+  const unit = pressure ? (real ? " Pa" : "") : real ? " L/s" : " cells/step";
+  const series = meters.map(m => pressure ? m.pressure.slice(-2 * span).map(p => p * (real?.pressure ?? 1)) : m.flow.slice(-2 * span).map(u => flowOf(m, u)));
+  const peak = Math.max(1e-9, ...series.map(list => list.reduce((a, x) => Math.max(a, Math.abs(x)), 0)));
+  const show = x => +(Math.abs(x) < peak / 1000 ? 0 : x).toPrecision(3);
+  const mean = (list, map = x => x) => list.reduce((a, x) => a + map(x), 0) / list.length;
+  const out = meters.map(m => m.slot >= 0 ? 0 : Math.max(0, mean(m.flow.slice(-span)) * m.area)), total = out.reduce((a, x) => a + x, 0);
+  $("meterScale").textContent = "±" + show(peak) + unit + " · last " + (config.drive ? "two cycles" : (2 * span * SUBSTEPS).toLocaleString() + " steps");
+  meters.forEach((m, i) => {
+    const list = series[i], recent = list.slice(-span), { canvas } = m;
+    if (meterAt != null) m.text.textContent = show(list[Math.max(0, Math.min(list.length - 1, Math.floor(list.length - 2 * span + meterAt * 2 * span)))]) + unit;
+    else if (config.drive === 2 && !pressure) m.text.textContent = "±" + show(recent.reduce((a, x) => Math.max(a, Math.abs(x)), 0)) + unit;
+    else if (pressure) m.text.textContent = show(Math.min(...recent)) + " to " + show(Math.max(...recent)) + unit;
+    else {
+      const back = mean(recent, x => Math.max(0, -x)), forth = mean(recent, x => Math.max(0, x));
+      m.text.textContent = show(mean(recent)) + unit + (m.slot < 0 && total > 0 ? " · " + Math.round(100 * out[i] / total) + "%" : "") +
+        (back > 0.01 * forth ? " · back " + Math.round(100 * back / Math.max(forth + back, 1e-9)) + "%" : "");
+    }
+    const ratio = Math.min(devicePixelRatio, 2), w = Math.round(canvas.clientWidth * ratio), h = Math.round(canvas.clientHeight * ratio);
+    if (canvas.width !== w || canvas.height !== h) Object.assign(canvas, { width: w, height: h });
+    const c = canvas.getContext("2d");
+    c.clearRect(0, 0, w, h);
+    c.fillStyle = "#273443";
+    c.fillRect(0, h / 2, w, 1);
+    if (meterAt != null) c.fillRect(meterAt * w, 0, 1, h);
+    c.strokeStyle = m.color;
+    c.lineWidth = 2 * ratio;
+    c.lineJoin = "round";
+    c.beginPath();
+    const every = Math.max(1, Math.floor(span / w));
+    for (let k = 0; k < list.length; k += every) c.lineTo((k + 2 * span - list.length) / (2 * span) * w, h / 2 - list[k] / peak * (h / 2 - 2 * ratio));
+    c.stroke();
+  });
+}
+
 const turns = ["turnX", "turnY", "turnZ"];
-const fields = ["axis", "mode", "enclosure", "up", "down", "side", ...turns, "inlet", "wind", "grid", "budget", "re", "inPort", "outPort"];
+const fields = ["axis", "mode", "enclosure", "up", "down", "side", ...turns, "inlet", "wind", "grid", "budget", "re", "inPort", "outPort", "drive"];
 
 function showStatus(message, error = false) {
   $("status").classList.toggle("error", error);
@@ -622,7 +939,7 @@ function showStatus(message, error = false) {
 function fail(err) {
   stopped = true;
   showStatus(err.message, true);
-  $("setup").disabled = $("display").disabled = $("toggle").disabled = $("restart").disabled = true;
+  $("setup").disabled = $("display").disabled = $("timing").disabled = $("toggle").disabled = $("restart").disabled = true;
   worker?.terminate();
   console.error(err);
 }
@@ -668,7 +985,9 @@ function showSettings(live) {
   const minima = [[0.2, 0.3, 0.15], [0.04, 0.04, 0.04], [0.2, 0.2, 0.2]][config.mode];
   $("windVal").value = config.wind.toFixed(3) + " cells/step";
   $("windRow").hidden = config.mode !== 2;
-  $("outPort").disabled = config.mode === 2;
+  $("pair").hidden = config.mode === 2;
+  $("roles").hidden = $("driveRow").hidden = config.mode !== 2;
+  showRoles();
   ["up", "down", "side"].forEach((id, i) => { $(id).min = minima[i]; });
   $("setup").disabled = $("restart").disabled = false;
 }
@@ -690,6 +1009,19 @@ function rebuild(source) {
   const c = Object.fromEntries(fields.map(id => [id, +$(id).value]));
   c.vertical = $("vertical").selectedIndex;
   c.level = c.vertical === 1 ? 2 : 1;
+  c.inlets = config?.inlets ?? 0;
+  c.closed = config?.closed ?? 0;
+  if (source.startsWith?.("role")) {
+    const roles = [...$("roles").querySelectorAll("select")], set = role => roles.reduce((sum, r) => r.value === role ? sum + 2 ** r.dataset.port : sum, 0);
+    c.inlets = set("in");
+    c.closed = set("closed");
+    if (!c.inlets) {
+      showRoles();
+      showStatus("At least one port has to be an inlet.", true);
+      return;
+    }
+    c.inPort = 31 - Math.clz32(c.inlets & -c.inlets);
+  }
   const preset = source === "preset" ? +$("preset").value : null;
   c.preset = file ? "file" : $("preset").value;
   c.name = file ? file.name : preset != null ? $("preset").selectedOptions[0].text : config.name;
@@ -706,7 +1038,8 @@ function rebuild(source) {
   if (preset != null || c.mode !== config.mode) [c.up, c.down, c.side] = padding(c.mode);
   if (source === "axis" || preset != null || file) {
     c.inPort = c.outPort = -1;
-  } else if (c.inPort === c.outPort && c.mode) {
+    c.inlets = c.closed = 0;
+  } else if (c.inPort === c.outPort && c.mode === 1) {
     if (source === "inPort") c.outPort = config.inPort;
     else c.inPort = config.outPort;
   }
@@ -740,23 +1073,29 @@ async function receive(data) {
   config = c;
   $("blockRow").hidden = !scene.capacity;
   $("active").value = "";
-  const count = ports.length / 8;
+  const count = ports.length / PORT;
   $("internal").disabled = $("fan").disabled = count < 2;
   $("detected").textContent = count ? count + (count === 1 ? " opening" : " openings") : "Closed mesh";
   $("ports").hidden = count < 2;
   $("ports").open = !!c.mode;
+  const names = [];
+  for (let i = 0; i < ports.length; i += PORT) {
+    const n = ports.subarray(i + 4, i + 7);
+    const weights = n.map(Math.abs);
+    const axis = weights.indexOf(Math.max(...weights));
+    names.push("Port " + (ports[i] + 1) + " · " + (n[axis] < 0 ? "−" : "+") + axes[c.axis][axis]);
+  }
   for (const id of ["inPort", "outPort"]) {
     $(id).replaceChildren();
-    for (let i = 0; i < ports.length; i += 8) {
-      const n = ports.subarray(i + 4, i + 7);
-      const weights = n.map(Math.abs);
-      const axis = weights.indexOf(Math.max(...weights));
-      const direction = (n[axis] < 0 ? "−" : "+") + axes[c.axis][axis];
-      $(id).add(new Option("Port " + (ports[i] + 1) + " · " + direction, ports[i]));
-    }
+    names.forEach((name, i) => $(id).add(new Option(name, i)));
   }
   c.inPort = info[16];
   c.outPort = info[17];
+  // Leaving another mode or loading a part starts with the one inlet the solver picked.
+  if (c.mode === 2 && !hasPort(c.inlets, c.inPort)) c.inlets = 2 ** c.inPort;
+  scene.names = names;
+  buildSequencer();
+  buildMeters();
   const limits = [];
   if (info[14] < c.inlet - 1e-6) limits.push("Inlet speed held at " + info[14].toFixed(3) + ": air leaves about " + info[20].toFixed(1) + "× faster than it enters");
   if (info[14] * info[20] > 0.2 + 1e-6) limits.push("Above 0.2 cells/step the air compresses as it does near the speed of sound (0.577), so forces are only rough" + (info[14] * info[20] > 0.4 + 1e-6 ? ". Above 0.4 the solver also becomes unstable" : ""));
@@ -802,7 +1141,7 @@ async function boot() {
   $("display").oninput = e => {
     $("opacity").disabled = !$("volume").checked;
     $("threshold").disabled = !$("iso").checked;
-    if (e.target.id === "field") $("threshold").value = [0.38, 0.35, 0.6, 0.45, 0.6][+$("field").value];
+    if (e.target.id === "field") $("threshold").value = [0.38, 0.35, 0.6, 0.45, 0.6, 0.38][+$("field").value];
     if (e.target.id === "vertical") fitView(true);
     if (e.target.id === "section") {
       showViewControls();
@@ -810,6 +1149,7 @@ async function boot() {
     }
     dirty = true;
   };
+  sequencerControls();
   $("toggle").onclick = () => {
     playing = !playing;
     $("playText").textContent = playing ? "Pause" : "Play";

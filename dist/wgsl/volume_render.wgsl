@@ -61,7 +61,7 @@ fn read_scalar(f: vec4<f32>, mode: u32) -> f32 {
   let range = ru.cam_pos.w * max(f.w, 0.5);
   // Root scales keep a weak wake visible next to the strong values at the part.
   if (mode == 2u) { return 0.5 + 0.5 * sign(f.z) * sqrt(abs(f.z) / range); }
-  if (mode != 0u) { return sqrt(f.y / range); }
+  if (mode != 0u && mode != 5u) { return sqrt(f.y / range); }
   return f.x / ru.cam_pos.w;
 }
 

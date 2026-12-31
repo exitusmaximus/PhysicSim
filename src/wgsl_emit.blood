@@ -37,6 +37,8 @@ priv fn push_sim_uniforms_wgsl(mut out: str) {
     out.push("  lz: f32,\n  h: f32,\n  step_idx: u32,\n  particle_dt: f32,\n")
     out.push("  inlet_dir_x: f32,\n  inlet_dir_y: f32,\n  inlet_dir_z: f32,\n  trail_len: u32,\n")
     out.push("  capacity: u32,\n  wake_start: f32,\n  driven: u32,\n  wind: f32,\n  field: u32,\n  nu: f32,\n")
+    // Direction into the part and present speed of each inlet. Bits 12 to 15 of its cells hold its number.
+    out.push("  drive: array<vec4<f32>, 16>,\n")
     out.push("};\n\n")
 }
 
@@ -283,7 +285,9 @@ pub fn emit_lbm_step_wgsl(ir: LbmShaderIr) -> str fails { SimError } {
         }
 
         fn boundary(p: vec3<u32>, i: u32, ct: u32) {
-          var v = vec3<f32>(params.inlet_vx, params.inlet_vy, params.inlet_vz);
+          // Only for inlets. One at rest is a shut valve: it gives back every wave that hits it.
+          let drive = params.drive[(cell_type[i] >> 12u) & 15u];
+          var v = drive.xyz * drive.w;
           var density = 1.0;
           if (ct == 1u) { v = vec3<f32>(0.0); }
           // A fan delivers its flow against back pressure: take the pressure of the air it pushes.
@@ -654,6 +658,25 @@ pub fn emit_vorticity_wgsl(ir: LbmShaderIr) -> str fails { SimError } {
         @group(0) @binding(4) var<storage, read> address: array<vec2<u32>>;
         @group(0) @binding(5) var<storage, read> grid: Grid;
         @group(0) @binding(6) var detail: texture_storage_3d<rgba16float, write>;
+        struct Meter { nx: f32, ny: f32, nz: f32, start: u32, end: u32 }
+        @group(0) @binding(7) var<storage, read> meters: array<Meter>;
+        @group(0) @binding(8) var<storage, read> meter_cells: array<u32>;
+        @group(0) @binding(9) var<storage, read_write> record: array<vec2<f32>>;
+
+        // Mean speed out of each port and mean pressure there, for the last 256 frames.
+        @compute @workgroup_size(1)
+        fn measure(@builtin(global_invocation_id) id: vec3<u32>) {
+          let m = meters[id.x];
+          var sum = vec3<f32>(0.0);
+          for (var k = m.start; k < m.end; k++) {
+            let here = moments[meter_cells[k]];
+            let wet = countOneBits((cell_type[meter_cells[k]] >> 3u) & 255u);
+            let share = select(f32(wet) / 8.0, 1.0, wet == 0u);
+            sum += share * vec3<f32>(dot(here.xyz, vec3<f32>(m.nx, m.ny, m.nz)), (here.w - 1.0) / 3.0, 1.0);
+          }
+          let frame = params.step_idx / u32(params.particle_dt);
+          record[(frame % 256u) * arrayLength(&meters) + id.x] = sum.xy / max(sum.z, 0.125);
+        }
         """)
     out.push("\n")
     push_site_wgsl(mut out)
@@ -826,10 +849,14 @@ pub fn emit_particle_step_wgsl() -> str {
           return 0.05 + 0.95 * share;
         }
 
-        // Even seeds anywhere in the air, odd ones at the inlet and the openings.
-        fn spawn_pos(seed: u32) -> vec3<f32> {
+        // Even seeds anywhere in the air, odd ones at the inlets and the openings.
+        // w is the number of the inlet plus one, or 0. The source view only shows air from inlets that blow.
+        fn spawn_pos(seed: u32) -> vec4<f32> {
+          let nowhere = vec4<f32>(-1.0, -1.0, -1.0, 0.0);
+          let from_inlet = (params.field & 7u) == 5u;
           if ((seed & 1u) == 0u) {
-            return vec3<f32>(rand01(seed), rand01(seed + 17u), rand01(seed + 29u)) * vec3<f32>(params.lx, params.ly, params.lz);
+            if (from_inlet) { return nowhere; }
+            return vec4<f32>(vec3<f32>(rand01(seed), rand01(seed + 17u), rand01(seed + 29u)) * vec3<f32>(params.lx, params.ly, params.lz), 0.0);
           }
         """)
     out.push("\n")
@@ -840,10 +867,12 @@ pub fn emit_particle_step_wgsl() -> str {
     out.push("  let jx = (rand01(seed + 13u) - 0.5) * params.h * 0.8;\n")
     out.push("  let jy = (rand01(seed + 29u) - 0.5) * params.h * 0.8;\n")
     out.push("  let jz = (rand01(seed + 47u) - 0.5) * params.h * 0.8;\n")
-    out.push("  let dir = vec3<f32>(params.inlet_dir_x, params.inlet_dir_y, params.inlet_dir_z);\n")
+    out.push("  let slot = (cell_type[cidx] >> 12u) & 15u;\n  let inlet = (cell_type[cidx] & 7u) == 2u;\n")
+    out.push("  if (from_inlet && !(inlet && params.drive[slot].w > 0.0)) { return nowhere; }\n")
+    out.push("  let dir = params.drive[slot].xyz;\n")
     out.push("  let start = (vec3<f32>(f32(x), f32(y), f32(z)) + 0.5) * params.h + vec3<f32>(jx, jy, jz);\n")
     out.push("  let ahead = start + dir * params.h * 0.75;\n")
-    out.push("  return select(start, ahead, in_fluid(ahead));\n")
+    out.push("  return vec4<f32>(select(start, ahead, in_fluid(ahead)), select(0.0, f32(slot + 1u), inlet));\n")
     out.push("}\n\n")
     out.push("@compute @workgroup_size(64, 1, 1)\n")
     out.push("fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n")
@@ -853,9 +882,12 @@ pub fn emit_particle_step_wgsl() -> str {
     out.push("  if (params.num_inlet_cells == 0u || base + tl > arrayLength(&trails)) { return; }\n")
     out.push("  let seed = pid * 1973u + params.step_idx * 9277u + 1u;\n")
     out.push("  let cur = trails[base];\n")
-    // Each trail has a fixed rank and fades out where the flow is too calm for it. w is its brightness.
+    // Each trail has a fixed rank and fades out where the flow is too calm for it. w is its brightness
+    // plus twice the source from spawn_pos.
     out.push("  let rank = rand01(pid + 7u);\n")
-    out.push("  let bright = mix(cur.w, f32(rank < density(cur.xyz)), 0.04);\n")
+    out.push("  let from_inlet = (params.field & 7u) == 5u;\n  let source = floor(cur.w * 0.5);\n")
+    out.push("  let shown = select(rank < density(cur.xyz), (source > 0.0), from_inlet);\n")
+    out.push("  let bright = min(mix(cur.w - 2.0 * source, f32(shown), 0.04), 1.0);\n")
     out.push("  if (cur.w > 0.0 && bright > 0.02 && (params.step_idx + pid) % 4096u != 0u) {\n")
     out.push("    let dt = params.particle_dt * params.h;\n")
     out.push("    let mid = cur.xyz + sample_vel(cur.xyz) * (dt * 0.5);\n")
@@ -863,11 +895,11 @@ pub fn emit_particle_step_wgsl() -> str {
     out.push("    let next_pos = cur.xyz + vel * dt;\n")
     out.push("    if (in_fluid(mid) && in_fluid(next_pos)) {\n")
     out.push("      for (var k = tl - 1u; k > 0u; k--) { trails[base + k] = trails[base + k - 1u]; }\n")
-    out.push("      trails[base] = vec4<f32>(next_pos, bright);\n      return;\n    }\n  }\n")
+    out.push("      trails[base] = vec4<f32>(next_pos, bright + 2.0 * source);\n      return;\n    }\n  }\n")
     out.push("  var born = vec4<f32>(0.0);\n")
     out.push("  for (var k = 0u; k < 8u; k++) {\n")
     out.push("    let p = spawn_pos(hash_u32(seed + k * 7919u));\n")
-    out.push("    if (in_fluid(p) && rank < density(p)) { born = vec4<f32>(p, 0.05); break; }\n  }\n")
+    out.push("    if (in_fluid(p.xyz) && (from_inlet || rank < density(p.xyz))) { born = vec4<f32>(p.xyz, 0.05 + 2.0 * p.w); break; }\n  }\n")
     out.push("  for (var k = 0u; k < tl; k++) { trails[base + k] = born; }\n")
     out.push("}\n")
     out
@@ -914,7 +946,7 @@ priv fn push_field_color_wgsl(mut out: str) {
           let range = ru.cam_pos.w * max(f.w, 0.5);
           // Root scales keep a weak wake visible next to the strong values at the part.
           if (mode == 2u) { return 0.5 + 0.5 * sign(f.z) * sqrt(abs(f.z) / range); }
-          if (mode != 0u) { return sqrt(f.y / range); }
+          if (mode != 0u && mode != 5u) { return sqrt(f.y / range); }
           return f.x / ru.cam_pos.w;
         }
 
@@ -1129,6 +1161,10 @@ pub fn emit_particle_render_wgsl() -> str {
     push_grid_wgsl(mut out)
     push_tile_wgsl(mut out)
     push_field_color_wgsl(mut out)
+    // One color per inlet, the same as `sources` in host.js. Inlets after the eighth share gray.
+    out.push("const SOURCE = array<vec3<f32>, 10>(vec3<f32>(0.0), vec3<f32>(0.2, 0.55, 0.93), vec3<f32>(0.91, 0.4, 0.14), vec3<f32>(0.0, 0.66, 0.53),\n")
+    out.push("  vec3<f32>(0.82, 0.56, 0.02), vec3<f32>(0.89, 0.3, 0.55), vec3<f32>(0.04, 0.67, 0.14), vec3<f32>(0.6, 0.53, 0.94),\n")
+    out.push("  vec3<f32>(0.92, 0.38, 0.39), vec3<f32>(0.61, 0.67, 0.75));\n\n")
     out.push("struct VsOut {\n  @builtin(position) clip: vec4<f32>,\n  @location(0) col: vec4<f32>,\n};\n\n")
     out.push("@vertex\nfn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {\n")
     out.push("  let tl = ru.flags.w;\n")
@@ -1136,17 +1172,19 @@ pub fn emit_particle_render_wgsl() -> str {
     out.push("  let k = min(seg + end_i, tl - 1u);\n")
     out.push("  let sample = trails[iid * tl + k];\n")
     out.push("  let age = 1.0 - f32(k) / f32(max(tl - 1u, 1u));\n")
-    out.push("  let mode = ru.flags.z;\n  let here = sample_fields(sample.xyz);\n  let value = read_scalar(here, mode);\n  let ink = paint(here, mode);\n")
+    out.push("  let mode = ru.flags.z;\n  let here = sample_fields(sample.xyz);\n  let value = read_scalar(here, mode);\n  var ink = paint(here, mode);\n")
     // Over pressure and vortices, let the trails stand out where there is something to see.
     out.push("  var strength = 1.0;\n")
     out.push("  if (mode == 2u) { strength = 0.2 + 2.8 * abs(value - 0.5); }\n")
     out.push("  if (mode == 3u || mode == 4u) { strength = 0.1 + 1.5 * value; }\n")
+    out.push("  let source = floor(trails[iid * tl].w * 0.5);\n  let bright = trails[iid * tl].w - 2.0 * source;\n")
+    out.push("  if (mode == 5u) { ink = SOURCE[min(u32(source), 9u)]; strength = f32(source > 0.0); }\n")
     out.push("  var out: VsOut;\n")
     out.push("  out.clip = ru.view_proj * vec4<f32>(sample.xyz, 1.0);\n")
-    out.push("  out.col = vec4<f32>(ink, age * age * 0.9 * min(strength, 1.0) * trails[iid * tl].w);\n")
+    out.push("  out.col = vec4<f32>(ink, age * age * 0.9 * min(strength, 1.0) * bright);\n")
     // Still air leaves no trail. Mark it with a dot so that the volume stays visible.
     out.push("  if (distance(trails[iid * tl].xyz, trails[iid * tl + tl - 1u].xyz) < 0.5 * ru.params1.x) {\n")
-    out.push("    out.col = vec4<f32>(0.5, 0.62, 0.76, select(0.0, 0.8 * trails[iid * tl].w, seg == 0u));\n")
+    out.push("    out.col = vec4<f32>(0.5, 0.62, 0.76, select(0.0, 0.8 * bright * f32(mode != 5u || source > 0.0), seg == 0u));\n")
     out.push("    out.clip.x += 0.004 * f32(end_i) * out.clip.w;\n  }\n")
     out.push("  return out;\n}\n\n")
     out.push("@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n  return in.col;\n}\n")

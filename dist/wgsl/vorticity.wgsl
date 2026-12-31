@@ -26,6 +26,7 @@ struct SimUniforms {
   wind: f32,
   field: u32,
   nu: f32,
+  drive: array<vec4<f32>, 16>,
 };
 
 struct Block { slot: u32, score: u32 }
@@ -53,6 +54,25 @@ fn block_dims(dims: vec3<u32>) -> vec3<u32> {
 @group(0) @binding(4) var<storage, read> address: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read> grid: Grid;
 @group(0) @binding(6) var detail: texture_storage_3d<rgba16float, write>;
+struct Meter { nx: f32, ny: f32, nz: f32, start: u32, end: u32 }
+@group(0) @binding(7) var<storage, read> meters: array<Meter>;
+@group(0) @binding(8) var<storage, read> meter_cells: array<u32>;
+@group(0) @binding(9) var<storage, read_write> record: array<vec2<f32>>;
+
+// Mean speed out of each port and mean pressure there, for the last 256 frames.
+@compute @workgroup_size(1)
+fn measure(@builtin(global_invocation_id) id: vec3<u32>) {
+  let m = meters[id.x];
+  var sum = vec3<f32>(0.0);
+  for (var k = m.start; k < m.end; k++) {
+    let here = moments[meter_cells[k]];
+    let wet = countOneBits((cell_type[meter_cells[k]] >> 3u) & 255u);
+    let share = select(f32(wet) / 8.0, 1.0, wet == 0u);
+    sum += share * vec3<f32>(dot(here.xyz, vec3<f32>(m.nx, m.ny, m.nz)), (here.w - 1.0) / 3.0, 1.0);
+  }
+  let frame = params.step_idx / u32(params.particle_dt);
+  record[(frame % 256u) * arrayLength(&meters) + id.x] = sum.xy / max(sum.z, 0.125);
+}
 const WALL = 0xffffffffu;
 
 fn size() -> vec3<u32> {

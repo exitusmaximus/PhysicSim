@@ -23,13 +23,13 @@ Then open `http://127.0.0.1:8080/web/`. The sphere starts in external flow. Sele
 - Drag to orbit, Shift-drag or right-drag to pan, and scroll to zoom. On touchscreens, pan with two fingers and pinch to zoom. The focused canvas also accepts arrow keys, Shift-arrows, +/− and Home.
 - Pause freezes the simulation while keeping the camera and visualization controls active. Restart restores the initial field. Changing the geometry, flow conditions or grid also restarts the simulation.
 - **Enclosure size** scales each side of the padded box from 1× to 3×. The STL and cell counts stay fixed. Larger enclosures leave fewer cells across the model. The slider previews the base cell size and restarts the simulation on release.
-- In **Full 3D**, toggle the volume, particle trails, isosurface and velocity vectors independently. Trails and 3D arrows are colored by the selected field: speed, vorticity, pressure, vortices or deflection. Over pressure and vortices, trails brighten where the field is strong. They are dense where speed and pressure change quickly and sparse in calm air. In the pressure view they also gather where pressure has built up; dots mark air that is standing still. Choose a translucent, wireframe or hidden mesh to see inside a pipe.
+- In **Full 3D**, toggle the volume, particle trails, isosurface and velocity vectors independently. Trails and 3D arrows are colored by the selected field: speed, turbulence, pressure, vortices, deflection or source. Over pressure and vortices, trails brighten where the field is strong. They are dense where speed and pressure change quickly and sparse in calm air. In the pressure view they also gather where pressure has built up; dots mark air that is standing still. Choose a translucent, wireframe or hidden mesh to see inside a pipe.
 
 ## Inspect a section
 
 Choose **X section**, **Y section** or **Z section** under **View**. Each plane is perpendicular to the named STL axis. **Section position** runs from the low to the high face of the enclosure. The coordinate is measured from the low face in STL units. The arrows beside it label the horizontal and vertical axes.
 
-Drag to pan and scroll to zoom. Point or tap to read speed, vorticity magnitude and relative pressure together. With **Deflection** selected, the reading shows the speed across the flow and its part along the up axis instead. The arrow keys pan beneath a centered marker. Optional velocity arrows show the component in the plane. The scalar fields use the full 3D flow. Pause to compare fields at the same instant. Returning to **Full 3D** restores the orbit and layers.
+Drag to pan and scroll to zoom. Point or tap to read speed, turbulence and relative pressure together. With **Deflection** selected, the reading shows the speed across the flow and its part along the up axis instead. The arrow keys pan beneath a centered marker. Optional velocity arrows show the component in the plane. The scalar fields use the full 3D flow. Pause to compare fields at the same instant. Returning to **Full 3D** restores the orbit and layers.
 
 **Pressure** uses blue for negative values, pale gray for zero and orange to red for positive values. In 3D, near-zero pressure becomes transparent and can look dark against the background. The section shows the color directly. Pressure changes can occur without rotation.
 
@@ -37,7 +37,7 @@ Drag to pan and scroll to zoom. Point or tap to read speed, vorticity magnitude 
 
 **Deflection** shows where the part pushes air off its path. The color gives the direction (orange up, blue-violet down, green sideways, along the chosen up axis) and gets stronger with the sideways speed. The particle trails gather there too. If the flow itself runs along the up axis, another axis is used, and the legend names it. In a duct, everything that runs across the source direction counts as deflected.
 
-**Vorticity** measures the magnitude of the curl of velocity. Strong shear along a surface can dominate the wake. A square-root color scale makes weaker rotation visible. The legend and point readings give the original values. At a refinement boundary the curl uses a centered stencil on the base grid when the fine stencil would mix cell spacings.
+**Turbulence** shows vorticity, the magnitude of the curl of velocity. It is not a turbulence intensity: strong steady shear along a surface can dominate the wake. A square-root color scale makes weaker rotation visible. The legend and point readings give the original values. At a refinement boundary the curl uses a centered stencil on the base grid when the fine stencil would mix cell spacings.
 
 ## Adaptive refinement
 
@@ -53,11 +53,22 @@ The selected STL axis maps to simulation +Z. The domain retains the original mes
 
 A closed STL is solid only where cell centers lie inside the mesh, so holes, bores and open cavities carry flow and walls keep their thickness. Walls thinner than about 1.44 cells are thickened to that size to stop leaks. A hole needs at least one cell across it, so raise the grid resolution or shrink the enclosure for small features. Sealed voids stay solid. An STL with open boundary loops has no inside, so its surface is still treated as a wall about 1.44 cells thick.
 
-**Sealed inlet** drives air into the inlet port from a sealed source, such as a fan, a hose or ram air, and simulates the air outside with it, so the exhaust can be followed after it leaves. **Outside air speed** makes that air flow past the part along the flow axis, independently of the source, so it bends the jet and presses it against the part. At 0, the default, the air is present but still, and only the jet sets it in motion. Every other port is an open outlet. The source keeps its flow against back pressure, and a solid plate behind it stops air escaping backwards. Padding factors multiply the largest mesh extent; raise **Sides** or **Downstream** to follow a jet further. A loaded STL with at least two ports starts in this mode.
+**Sealed inlet** drives air into the inlet port from a sealed source, such as a fan, a hose or ram air, and simulates the air outside with it, so the exhaust can be followed after it leaves. **Outside air speed** makes that air flow past the part along the flow axis, independently of the source, so it bends the jet and presses it against the part. At 0, the default, the air is present but still, and only the jet sets it in motion. Under **Ports**, set each port to inlet, outlet or closed. Up to 16 inlets can blow at once, all at the inlet speed. Ports after the 32nd stay outlets. The source keeps its flow against back pressure, and a solid plate behind it stops air escaping backwards. Padding factors multiply the largest mesh extent; raise **Sides** or **Downstream** to follow a jet further. A loaded STL with at least two ports starts in this mode.
 
 **Inlet speed** is in grid cells per time step: at 0.060 the air crosses 6 cells in 100 steps. It sets how finely time is cut, not a real speed. Sound crosses 0.577 cells per step, so stay at 0.2 or below for air well under the speed of sound. The slider goes to 0.5 and the panel warns above 0.2; above 0.4 the solver becomes unstable. Use **Real air speed** for a speed in km/h.
 
-**Real air speed** converts the legend and readings to m/s, Pa and, for vorticity and vortices, 1/s, for air at 1.2 kg/m³. Rotation assumes an STL in millimeters. In external flow it is the wind or vehicle speed. For a sealed inlet it is the speed of the outside air, and the panel shows the matching inlet speed. With still outside air, and in internal flow, it is the speed whose ram pressure equals the measured inlet pressure; let the flow settle first. The conversion changes the numbers, not the flow picture. It does not change the Reynolds number either, which you set separately.
+**Air source** decides how the inlets of a sealed part blow: steadily, in **Pulses** like an exhaust, or in **Push and pull** like a speaker. The last two open the **Sequencer**, one row per inlet:
+
+- **Cycle** sets the columns: 4 or 2 strokes for engines, or 1 to 16 free steps. Tick the steps in which an inlet blows. Neighboring steps join into one pulse. An inlet at rest is a shut valve and reflects waves.
+- **Delay** shifts a row by any angle, in crank degrees for engines (720° for four strokes), else in degrees of the cycle. **Vol. %** scales its pulses. The note below gives the air per cycle in cm³.
+- **Engine speed** or **Cycles per second** and **Gas temperature** set the real time scale through the speed of sound, so waves and resonances keep their real timing. This assumes an STL in millimeters, and replaces **Real air speed**.
+- For a pure tone, choose **Push and pull**, **Free** and one step per cycle.
+
+**Port readings** show flow or pressure at every open port over the last two cycles. The figures cover the last cycle: mean flow, share of the total outflow, and the part that flows back. In push and pull they give the peak. Point at a curve to read a moment. The **Source** field colors trails by the inlet they came from.
+
+Tested on a straight pipe, its resonance came out 2–6% below the calculated one, and that of a ported box about 10% below. Pulses are smooth and the gas has one temperature, so the shock-like first burst of a real exhaust valve, cooling along the pipe and engine power are out of reach. Only the front of a speaker cone is simulated.
+
+**Real air speed** converts the legend and readings to m/s, Pa and, for turbulence and vortices, 1/s, for air at 1.2 kg/m³. Rotation assumes an STL in millimeters. In external flow it is the wind or vehicle speed. For a sealed inlet it is the speed of the outside air, and the panel shows the matching inlet speed. With still outside air, and in internal flow, it is the speed whose ram pressure equals the measured inlet pressure; let the flow settle first. The conversion changes the numbers, not the flow picture. It does not change the Reynolds number either, which you set separately.
 
 **External flow** surrounds the object with a wind tunnel along the selected axis. Open cavities take part: wind can enter one mouth and leave through another. The upstream and downstream padding factors multiply the axial extent, and side padding scales with the transverse extents. Thin objects receive a minimum margin, and flat ones get side room according to their length and width.
 
@@ -76,6 +87,7 @@ sh -ec '
   blood check
   blood lint || true  # one known warning: empty_tunnel_voxels is used only by the tests
   blood test
+  node tests/sequencer.mjs
   blood run
   mkdir -p dist/wgsl
   blood build --target wasm32-unknown-unknown --emit cdylib -o dist/flow_sim.wasm

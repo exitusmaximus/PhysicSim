@@ -26,6 +26,7 @@ struct SimUniforms {
   wind: f32,
   field: u32,
   nu: f32,
+  drive: array<vec4<f32>, 16>,
 };
 
 const CX = array<i32, 19>(0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0);
@@ -235,7 +236,9 @@ fn calm(p: vec3<u32>) -> f32 {
 }
 
 fn boundary(p: vec3<u32>, i: u32, ct: u32) {
-  var v = vec3<f32>(params.inlet_vx, params.inlet_vy, params.inlet_vz);
+  // Only for inlets. One at rest is a shut valve: it gives back every wave that hits it.
+  let drive = params.drive[(cell_type[i] >> 12u) & 15u];
+  var v = drive.xyz * drive.w;
   var density = 1.0;
   if (ct == 1u) { v = vec3<f32>(0.0); }
   // A fan delivers its flow against back pressure: take the pressure of the air it pushes.

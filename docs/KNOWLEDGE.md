@@ -29,6 +29,8 @@ Lengths are in base grid cells and times in base steps unless noted. "Wind" is t
 | 12–29 | direction of the real STL surface, three times six bits |
 | 30 | sheltered: inside a duct or cavity |
 
+In inlet cells bits 12–15 hold the inlet's number instead, set by `upload` in `host.js`.
+
 Solid cells carry direction bits too, so compare the type with `& 7u`.
 
 ## Solver rules
@@ -89,6 +91,26 @@ Air slides along the real STL surface with the friction of the Werner-Wengle wal
 
 Blocks of 4³ base cells become 8³ fine cells, up to 1024 blocks, chosen again every 24 steps. The CPU solver does not have this, so the tests do not cover it.
 
+### Inlets and pulses
+
+`signal` in `host.js` gives each inlet's strength, and `drive` writes it to the shader once per frame (3 steps). An inlet cell holds its speed and copies the density of the air beside it, so at zero speed it reflects sound like a shut valve. The CPU solver only knows one steady inlet direction.
+
+A step lasts `0.57735 × cell size / speed of sound`. This fixes real time, so real speeds follow from the inlet speed: 0.1 is 17% of the speed of sound.
+
+Checks with one pulse into air at rest, 20 °C, measured from the zero crossings of the pressure at the inlet (default refinement):
+
+| Part | Cell | Measured | Calculated |
+|---|---|---|---|
+| Pipe, 400 mm long, 48 mm bore, open at one end | 8.3 mm | 195 Hz | 203–207 Hz |
+| Same | 5 mm | 199 Hz | 205–207 Hz |
+| Box of 7.3 L with a port 55 mm wide, 110 mm long | 6.3 mm | 72 Hz | about 79 Hz |
+
+Without refinement the pipe rang about 14% slow and died out faster. The calculated values include the usual end corrections, which are estimates for the box.
+
+Each inlet's speed is trimmed by up to 25% for the way the grid rounds its opening, because identical pipes six cells wide otherwise got up to 12% different air. On such pipes the outflow reads about 7% below the inflow.
+
+Outlets are metered two cells inside the mouth: air flowing back in reaches the mouth from all sides, so a meter there misses part of it.
+
 ## Views
 
 - **Deflection** is the speed across the flow axis. It is hidden below about 2% of the wind (4% of the full-color speed in external flow).
@@ -106,4 +128,4 @@ Blocks of 4³ base cells become 8³ fine cells, up to 1024 blocks, chosen again 
 - Treat results as qualitative. Away from walls the air behaves like a Reynolds number from a few hundred to a few thousand, whatever is set; the panel shows the value.
 - Stall angles and drag are estimates.
 - Automated checks ran in Chromium. The page is used in Firefox but has no automated check there.
-- Nothing in the page measures forces or frequencies yet.
+- Nothing in the page measures forces or finds frequencies by itself yet. The port readings show curves only.

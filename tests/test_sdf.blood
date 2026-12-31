@@ -362,3 +362,86 @@ test "an inlet speed up to 0.5 is kept, and a narrow outlet never exceeds the ch
         assert sim_free(pipe) == 0
     }
 }
+
+/// A box of 24 x 12 x 16 cells of 0.05 with a cavity, one hole at each end of the bottom and one in the top.
+priv fn build_manifold() -> Vec<Triangle> {
+    let solid: Vec<u8> = Vec.filled(26 * 14 * 18, 0)
+    for z in 0..16 {
+        for y in 0..12 {
+            for x in 0..24 {
+                let in_y = y >= 3 && y < 9
+                let cavity = x >= 2 && x < 22 && y >= 2 && y < 10 && z >= 3 && z < 13
+                let bottom = z < 3 && in_y && ((x >= 3 && x < 9) || (x >= 15 && x < 21))
+                let top = z >= 13 && in_y && x >= 9 && x < 15
+                if !cavity && !bottom && !top { solid[((z + 1) * 14 + y + 1) * 26 + x + 1] = 1 }
+            }
+        }
+    }
+    let out: Vec<Triangle> = []
+    let steps: Vec<u64> = [1, 26, 364]
+    for i in 0..solid.len() {
+        if solid[i] == 0 { continue }
+        let at = Vec3 { x: (i % 26).to_f32(), y: (i / 26 % 14).to_f32(), z: (i / 364).to_f32() }
+        for a in 0..3 {
+            let axis = Vec3 { x: if a == 0 { 1.0 } else { 0.0 }, y: if a == 1 { 1.0 } else { 0.0 }, z: if a == 2 { 1.0 } else { 0.0 } }
+            let u = Vec3 { x: axis.z, y: axis.x, z: axis.y }
+            let v = Vec3 { x: axis.y, y: axis.z, z: axis.x }
+            for side in 0..2 {
+                if solid[if side == 0 { i - steps[a] } else { i + steps[a] }] == 1 { continue }
+                let p = if side == 0 { at } else { Vec3.add(at, axis) }
+                let n = if side == 0 { Vec3.scale(axis, -1.0) } else { axis }
+                let (b, d) = if side == 0 { (v, u) } else { (u, v) }
+                let q: Vec<Vec3> = [p, Vec3.add(p, b), Vec3.add(Vec3.add(p, b), d), Vec3.add(p, d)]
+                for k in 0..4 { q[k] = Vec3.scale(q[k], 0.05) }
+                out.push(Triangle { v0: q[0], v1: q[1], v2: q[2], normal: n })
+                out.push(Triangle { v0: q[0], v1: q[2], v2: q[3], normal: n })
+            }
+        }
+    }
+    out
+}
+
+test "a sealed inlet can blow in through several ports and close others" {
+    let pad = DomainPadding { upstream: 0.4, downstream: 0.6, lateral: 0.3 }
+    let (tris, domain, dims) = build_domain_for_stl(build_manifold(), .Fan, pad, 40, .Z)?
+    let ops = detect_ports(tris, domain)?
+    assert ops.len() == 3
+    let top: u32 = 0
+    for i in 0..3 { if ops[i].normal.z > 0.5 { top = ops[i].id } }
+    let (a, b): (u32, u32) = if top == 0 { (1, 2) } else if top == 1 { (0, 2) } else { (0, 1) }
+    let ports: Vec<u64> = [0, 0, 0, 0]
+    let both = voxelize_mesh(tris, domain, dims, .Fan, ops, a, top, [], (1 << a) | (1 << b), 0)
+    for i in 0..both.cell_type.len() {
+        if both.cell_type[i] == CELL_INLET { ports[both.mouth[i].to_u64()] += 1 }
+    }
+    assert ports[top.to_u64() + 1] == 0
+    assert ports[a.to_u64() + 1] > 10 && ports[b.to_u64() + 1] > 10 && ports[0] == 0
+
+    // With lids on every way out no air is left inside.
+    let shut = voxelize_mesh(tris, domain, dims, .Fan, ops, a, top, [], 0, (1 << top) | (1 << b))
+    let center = Vec3.scale(Vec3 { x: domain.stl_min_x + domain.stl_max_x, y: domain.stl_min_y + domain.stl_max_y, z: domain.stl_min_z + domain.stl_max_z }, 0.5)
+    let middle = cell_index(dims, (center.x / domain.h).to_u64(), (center.y / domain.h).to_u64(), (center.z / domain.h).to_u64())
+    assert both.cell_type[middle] == CELL_FLUID && shut.cell_type[middle] == CELL_SOLID
+
+    // One lid blocks its whole hole on both grids: every column of cells through it meets a wall.
+    let one = voxelize_mesh(tris, domain, dims, .Fan, ops, a, top, [], 0, 1 << b)
+    let half = domain
+    half.h *= 0.5
+    let dual = GridDims { nx: dims.nx * 2, ny: dims.ny * 2, nz: dims.nz * 2 }
+    let fine = voxelize_mesh(tris, half, dual, .Fan, ops, a, top, one.cell_type, 0, 1 << b)
+    let hole = ops[b.to_u64()].centroid
+    for dy in 0..5 {
+        for dx in 0..5 {
+            let x = hole.x + 0.06 * (dx.to_f32() - 2.0)
+            let y = hole.y + 0.06 * (dy.to_f32() - 2.0)
+            let coarse_walls: u64 = 0
+            let fine_walls: u64 = 0
+            // From below the box up to the middle of its cavity.
+            for z in 0..(center.z / half.h).to_u64() {
+                if fine.cell_type[cell_index(dual, (x / half.h).to_u64(), (y / half.h).to_u64(), z)] == CELL_SOLID { fine_walls += 1 }
+                if one.cell_type[cell_index(dims, (x / domain.h).to_u64(), (y / domain.h).to_u64(), z / 2)] == CELL_SOLID { coarse_walls += 1 }
+            }
+            assert coarse_walls > 0 && fine_walls > 0
+        }
+    }
+}

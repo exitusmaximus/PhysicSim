@@ -74,10 +74,25 @@
     summary { cursor: pointer; }
     details .pair { margin-top: 9px; gap: 6px; }
     details input[type=number] { width: 100%; padding: 0 6px; }
-    #ports select { width: 100%; }
+    #pair select { width: 100%; }
+    #roles { display: grid; gap: 6px; margin-top: 9px; }
+    #timing table { border-spacing: 2px; width: 100%; table-layout: auto; }
+    #timing th { font-size: 11px; font-weight: 500; color: var(--muted); text-align: center; }
+    #timing th.key { text-align: left; white-space: nowrap; }
+    #timing th.key::before { margin-right: 6px; }
+    #timing td { text-align: center; }
+    #timing td input[type=number] { width: 42px; padding: 0 5px; appearance: textfield; }
+    #timing td input[type=checkbox] { display: block; margin: auto; width: 14px; height: 14px; }
+    #timing td input.now { outline: 2px solid var(--muted); outline-offset: 1px; }
+    .scroll { overflow-x: auto; }
+    #cycleWarning { color: #ffbe87; font-size: 12px; }
+    #cycleNote, #meterScale { font-size: 12px; }
+    #meterRows { display: grid; gap: 10px; }
+    #meterRows canvas { height: 44px; margin-top: 4px; cursor: crosshair; touch-action: auto; }
+    .plain .ramp, .plain .row { display: none; }
     #effective { color: #ffbe87; font-size: 12px; }
     .key { gap: 7px; }
-    .key::before { content: ""; height: 8px; width: 8px; border-radius: 50%; background: var(--accent); }
+    .key::before { content: ""; display: inline-block; height: 8px; width: 8px; border-radius: 50%; background: var(--key, var(--accent)); }
     .out::before { background: #ff9a54; }
     .layer { display: flex; align-items: center; gap: 9px; cursor: pointer; min-height: 21px; }
     input[type=checkbox] { width: 16px; height: 16px; }
@@ -149,10 +164,11 @@
           </div>
           <details id="ports" hidden>
             <summary>Ports</summary>
-            <div class="pair">
+            <div class="pair" id="pair">
               <label><span class="key">Inlet</span><select id="inPort"></select></label>
               <label><span class="key out">Outlet</span><select id="outPort"></select></label>
             </div>
+            <div id="roles" hidden></div>
           </details>
           <div class="range">
             <div class="row"><label for="enclosure">Enclosure size</label><output id="enclosureVal" for="enclosure">1.00×</output></div>
@@ -187,8 +203,30 @@
           </label>
           <div class="range"><div class="row"><label for="inlet">Inlet speed</label><output id="inletVal" for="inlet">0.060 cells/step</output></div><input id="inlet" type="range" title="How many grid cells the air crosses per time step. Sound crosses 0.577, so stay at 0.2 or below for real air speeds well under the speed of sound" min="0.01" max="0.5" step="0.005" value="0.06"></div>
           <div class="range" id="windRow" hidden><div class="row"><label for="wind">Outside air speed</label><output id="windVal" for="wind">0.000 cells/step</output></div><input id="wind" type="range" min="0" max="0.1" step="0.005" value="0" title="Air flowing past the part along the flow axis. 0 is still air"></div>
+          <label class="row" id="driveRow" hidden>Air source<select id="drive" title="Steady air, separate pushes like an exhaust, or air pushed and pulled like a speaker"><option value="0">Steady</option><option value="1">Pulses</option><option value="2">Push and pull</option></select></label>
           <label class="row">Reynolds number<input type="number" id="re" min="5" max="10000000" value="200000" required></label>
           <div id="effective" hidden></div>
+        </section>
+      </fieldset>
+      <fieldset id="timing" hidden>
+        <section>
+          <h2>Sequencer</h2>
+          <label class="row">Cycle<select id="kind"><option value="4">4-stroke engine</option><option value="2">2-stroke engine</option><option value="0">Free</option></select></label>
+          <label class="row" id="columnsRow">Steps per cycle<input type="number" id="columns" min="1" max="16" step="1" required></label>
+          <div class="scroll"><table id="sequence"></table></div>
+          <label class="row"><span id="rateLabel"></span><input type="number" id="rate" min="0.1" max="100000" step="any" required></label>
+          <div class="range"><div class="row"><label for="width">Pulse length</label><output id="widthVal" for="width">100%</output></div><input id="width" type="range" min="0.2" max="2" step="0.05" value="1" title="How long each pulse lasts, against its share of the cycle. Above 100% it runs on into the next step"></div>
+          <label class="row">Gas temperature · °C<input type="number" id="celsius" min="-50" max="1200" step="any" required title="Sets the speed of sound, and with it how pulses travel and resonate"></label>
+          <div class="muted" id="cycleNote"></div>
+          <div id="cycleWarning" hidden></div>
+        </section>
+      </fieldset>
+      <fieldset id="meters" hidden>
+        <section>
+          <h2>Port readings</h2>
+          <label class="row">Show<select id="meterField"><option value="flow">Flow</option><option value="pressure">Pressure</option></select></label>
+          <div class="muted" id="meterScale"></div>
+          <div id="meterRows"></div>
         </section>
       </fieldset>
       <fieldset id="display" disabled>
@@ -196,7 +234,7 @@
           <h2>Visualization</h2>
           <div class="pair">
             <label>View<select id="section"><option value="">Full 3D</option><option value="X">X section</option><option value="Y">Y section</option><option value="Z">Z section</option></select></label>
-            <label>Field<select id="field"><option value="0">Speed</option><option value="1">Vorticity</option><option value="2">Pressure</option><option value="3">Vortices</option><option value="4">Deflection</option></select></label>
+            <label>Field<select id="field"><option value="0">Speed</option><option value="1">Turbulence</option><option value="2">Pressure</option><option value="3">Vortices</option><option value="4">Deflection</option><option value="5">Source</option></select></label>
           </div>
           <label class="row">Up axis<select id="vertical" title="The STL axis that points up on screen"><option>X</option><option>Y</option><option selected>Z</option></select></label>
           <label class="row">Real air speed · km/h<input type="number" id="real" min="1" max="400" step="any" placeholder="off" title="Shows speed in m/s, pressure in Pa and rotation in 1/s for air at 1.2 kg/m³. Rotation assumes an STL in millimeters."></label>

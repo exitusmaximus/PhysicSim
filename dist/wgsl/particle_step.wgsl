@@ -26,6 +26,7 @@ struct SimUniforms {
   wind: f32,
   field: u32,
   nu: f32,
+  drive: array<vec4<f32>, 16>,
 };
 
 @group(0) @binding(0) var<uniform> params: SimUniforms;
@@ -141,10 +142,14 @@ fn density(p: vec3<f32>) -> f32 {
   return 0.05 + 0.95 * share;
 }
 
-// Even seeds anywhere in the air, odd ones at the inlet and the openings.
-fn spawn_pos(seed: u32) -> vec3<f32> {
+// Even seeds anywhere in the air, odd ones at the inlets and the openings.
+// w is the number of the inlet plus one, or 0. The source view only shows air from inlets that blow.
+fn spawn_pos(seed: u32) -> vec4<f32> {
+  let nowhere = vec4<f32>(-1.0, -1.0, -1.0, 0.0);
+  let from_inlet = (params.field & 7u) == 5u;
   if ((seed & 1u) == 0u) {
-    return vec3<f32>(rand01(seed), rand01(seed + 17u), rand01(seed + 29u)) * vec3<f32>(params.lx, params.ly, params.lz);
+    if (from_inlet) { return nowhere; }
+    return vec4<f32>(vec3<f32>(rand01(seed), rand01(seed + 17u), rand01(seed + 29u)) * vec3<f32>(params.lx, params.ly, params.lz), 0.0);
   }
   let pick = hash_u32(seed) % params.num_inlet_cells;
   let cidx = inlet_cells[pick];
@@ -156,10 +161,13 @@ fn spawn_pos(seed: u32) -> vec3<f32> {
   let jx = (rand01(seed + 13u) - 0.5) * params.h * 0.8;
   let jy = (rand01(seed + 29u) - 0.5) * params.h * 0.8;
   let jz = (rand01(seed + 47u) - 0.5) * params.h * 0.8;
-  let dir = vec3<f32>(params.inlet_dir_x, params.inlet_dir_y, params.inlet_dir_z);
+  let slot = (cell_type[cidx] >> 12u) & 15u;
+  let inlet = (cell_type[cidx] & 7u) == 2u;
+  if (from_inlet && !(inlet && params.drive[slot].w > 0.0)) { return nowhere; }
+  let dir = params.drive[slot].xyz;
   let start = (vec3<f32>(f32(x), f32(y), f32(z)) + 0.5) * params.h + vec3<f32>(jx, jy, jz);
   let ahead = start + dir * params.h * 0.75;
-  return select(start, ahead, in_fluid(ahead));
+  return vec4<f32>(select(start, ahead, in_fluid(ahead)), select(0.0, f32(slot + 1u), inlet));
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -171,7 +179,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let seed = pid * 1973u + params.step_idx * 9277u + 1u;
   let cur = trails[base];
   let rank = rand01(pid + 7u);
-  let bright = mix(cur.w, f32(rank < density(cur.xyz)), 0.04);
+  let from_inlet = (params.field & 7u) == 5u;
+  let source = floor(cur.w * 0.5);
+  let shown = select(rank < density(cur.xyz), (source > 0.0), from_inlet);
+  let bright = min(mix(cur.w - 2.0 * source, f32(shown), 0.04), 1.0);
   if (cur.w > 0.0 && bright > 0.02 && (params.step_idx + pid) % 4096u != 0u) {
     let dt = params.particle_dt * params.h;
     let mid = cur.xyz + sample_vel(cur.xyz) * (dt * 0.5);
@@ -179,14 +190,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let next_pos = cur.xyz + vel * dt;
     if (in_fluid(mid) && in_fluid(next_pos)) {
       for (var k = tl - 1u; k > 0u; k--) { trails[base + k] = trails[base + k - 1u]; }
-      trails[base] = vec4<f32>(next_pos, bright);
+      trails[base] = vec4<f32>(next_pos, bright + 2.0 * source);
       return;
     }
   }
   var born = vec4<f32>(0.0);
   for (var k = 0u; k < 8u; k++) {
     let p = spawn_pos(hash_u32(seed + k * 7919u));
-    if (in_fluid(p) && rank < density(p)) { born = vec4<f32>(p, 0.05); break; }
+    if (in_fluid(p.xyz) && (from_inlet || rank < density(p.xyz))) { born = vec4<f32>(p.xyz, 0.05 + 2.0 * p.w); break; }
   }
   for (var k = 0u; k < tl; k++) { trails[base + k] = born; }
 }
