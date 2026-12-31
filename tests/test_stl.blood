@@ -1,0 +1,122 @@
+namespace flow_sim
+
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(v.to_bits())
+}
+
+priv fn push_tri_bin(mut b: std.bytes.Bytes, nx: f32, ny: f32, nz: f32, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, x2: f32, y2: f32, z2: f32) {
+    push_f32_le(mut b, nx)
+    push_f32_le(mut b, ny)
+    push_f32_le(mut b, nz)
+    push_f32_le(mut b, x0)
+    push_f32_le(mut b, y0)
+    push_f32_le(mut b, z0)
+    push_f32_le(mut b, x1)
+    push_f32_le(mut b, y1)
+    push_f32_le(mut b, z1)
+    push_f32_le(mut b, x2)
+    push_f32_le(mut b, y2)
+    push_f32_le(mut b, z2)
+    b.push_u16_le(0)
+}
+
+priv fn build_unit_cube_binary_stl() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(84 + 12 * 50)
+    for _ in 0..80 {
+        b.push_byte(0)
+    }
+    b.push_u32_le(12)
+    push_tri_bin(mut b, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0)
+    push_tri_bin(mut b, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0)
+    push_tri_bin(mut b, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+    push_tri_bin(mut b, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0)
+    push_tri_bin(mut b, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+    push_tri_bin(mut b, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+    push_tri_bin(mut b, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0)
+    push_tri_bin(mut b, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    push_tri_bin(mut b, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0)
+    push_tri_bin(mut b, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0)
+    push_tri_bin(mut b, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0)
+    push_tri_bin(mut b, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "stl binary unit cube count, exact AABB, and watertight zero openings" {
+    let raw = build_unit_cube_binary_stl()
+    let tris = parse_stl(raw)?
+    assert tris.len() == 12
+    let bb = compute_aabb(tris)?
+    assert bb.min.x == 0.0 && bb.min.y == 0.0 && bb.min.z == 0.0
+    assert bb.max.x == 1.0 && bb.max.y == 1.0 && bb.max.z == 1.0
+    let ops = detect_openings(tris)
+    assert ops.len() == 0
+}
+
+test "stl ascii facet parsing" {
+    let src: str = """
+        solid tri
+          facet normal 0 0 1
+            outer loop
+              vertex 0.0 0.0 0.5
+              vertex 2.0 0.0 0.5
+              vertex 0.0 3.0 0.5
+            endloop
+          endfacet
+        endsolid tri
+        """
+    let bytes = std.bytes.of_str(src)
+    let tris = parse_stl(bytes)?
+    assert tris.len() == 1
+    let bb = compute_aabb(tris)?
+    assert bb.max.x == 2.0
+    assert bb.max.y == 3.0
+}
+
+test "stl small facets retain their normal and proportional padding" {
+    let bytes = std.bytes.of_str("""
+        solid tri
+          facet normal 0 0 0
+            outer loop
+              vertex 0 0 0
+              vertex 0 0.00001 0
+              vertex 0 0 0.00001
+            endloop
+          endfacet
+        endsolid tri
+        """)
+    let tris = parse_stl(bytes)?
+    assert tris[0].normal.x > 0.999
+    let (_, domain, _) = build_domain_for_stl(tris, .Internal, DomainPadding.default_internal(), 40, .Z)?
+    assert (domain.stl_min_z / domain.lz - 0.08 / 1.16).abs() < 0.0001
+}
+
+test "stl domain scales proportionally with isotropic cubic voxels" {
+    let pipe_tris = build_venturi_pipe_stl(4.0, 0.5, 0.25, 12, 20)
+    let (_, domain, dims) = build_domain_for_stl(pipe_tris, .Internal, DomainPadding.default_internal(), 40, .Z)?
+    // Elongated pipe along Z => nz must be substantially larger than nx, ny.
+    assert dims.nz > dims.nx
+    assert dims.nz > dims.ny
+    // Exact isotropic cubic voxels: lx/nx == ly/ny == lz/nz == h
+    assert ((domain.lx / dims.nx.to_f32()) - domain.h).abs() < 0.0001
+    assert ((domain.ly / dims.ny.to_f32()) - domain.h).abs() < 0.0001
+    assert ((domain.lz / dims.nz.to_f32()) - domain.h).abs() < 0.0001
+    // STL retains its exact real size (length = 4.0) inside domain.
+    assert ((domain.stl_max_z - domain.stl_min_z) - 4.0).abs() < 0.001
+}
+
+test "stl opening detector finds both ends of Venturi pipe" {
+    let pipe_tris = build_venturi_pipe_stl(2.4, 0.5, 0.3, 12, 24)
+    let (shifted, _, _) = build_domain_for_stl(pipe_tris, .Internal, DomainPadding.default_internal(), 32, .Z)?
+    let ops = detect_openings(shifted)
+    assert ops.len() == 2
+    assert ops[0].radius > 0.45 && ops[0].radius < 0.55
+    assert ops[1].radius > 0.45 && ops[1].radius < 0.55
+    // Normals point away from each other along Z.
+    assert Vec3.dot(ops[0].normal, ops[1].normal) < -0.95
+}
+
+test "stl rejects truncated binary payload" {
+    let bad: Vec<u8> = [0, 1, 2, 3, 4]
+    let res = try parse_stl(bad)
+    assert res.is_err()
+}

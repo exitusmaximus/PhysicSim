@@ -1,0 +1,28 @@
+namespace flow_sim
+
+// Numerical stability and conservation checks for the 3D D3Q19 LBM field.
+
+pub fn verify_lbm_field(f: LbmField, tol: f32) -> () needs { InvariantCheck } fails { SimError } {
+    InvariantCheck.assert_finite(f.u)?
+    InvariantCheck.assert_finite(f.v)?
+    InvariantCheck.assert_finite(f.w)?
+    InvariantCheck.assert_finite(f.vort)?
+    InvariantCheck.assert_finite(f.sdf)?
+    InvariantCheck.assert_positive(f.rho)?
+
+    let flux_in = f.slice_flux_z(0)
+    let flux_out = f.slice_flux_z(f.dims.nz - 1)
+    if flux_in.abs() > 0.001 {
+        InvariantCheck.assert_flux_conservation(flux_in, flux_out, tol)?
+    }
+}
+
+pub fn verify_solid_noslip(f: LbmField) -> () fails { SimError } {
+    for i in 0..f.cell_type.len() {
+        if f.cell_type[i] == CELL_SOLID {
+            if f.u[i] != 0.0 || f.v[i] != 0.0 || f.w[i] != 0.0 {
+                fail SimError { code: 30, detail: i }
+            }
+        }
+    }
+}

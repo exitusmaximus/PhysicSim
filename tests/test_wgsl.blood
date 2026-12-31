@@ -1,0 +1,100 @@
+namespace flow_sim
+
+priv fn balanced_braces(src: str) -> bool {
+    let depth: i64 = 0
+    for i in 0..src.len() {
+        let ch = src.byte(i)
+        if ch == '{' {
+            depth += 1
+        } else if ch == '}' {
+            depth -= 1
+            if depth < 0 { return false }
+        }
+    }
+    depth == 0
+}
+
+priv fn balanced_parens(src: str) -> bool {
+    let depth: i64 = 0
+    for i in 0..src.len() {
+        let ch = src.byte(i)
+        if ch == '(' {
+            depth += 1
+        } else if ch == ')' {
+            depth -= 1
+            if depth < 0 { return false }
+        }
+    }
+    depth == 0
+}
+
+test "wgsl emitter generates balanced 3d d3q19 compute and render shaders" {
+    let dims = GridDims { nx: 32, ny: 32, nz: 48 }
+    let domain = DomainBox {
+        lx: 3.2, ly: 3.2, lz: 4.8, h: 0.1
+        stl_min_x: 0.8, stl_min_y: 0.8, stl_min_z: 1.0
+        stl_max_x: 2.4, stl_max_y: 2.4, stl_max_z: 2.6
+    }
+    let params = LbmParams.new(0.06, 120.0, 12.0, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    let ir = LbmShaderIr.new(dims, domain, params)
+
+    let lbm = emit_lbm_step_wgsl(ir)?
+    assert balanced_braces(lbm) && balanced_parens(lbm)
+    assert lbm.contains("@compute @workgroup_size(4, 4, 4)")
+    assert lbm.contains("lbm_eq")
+    assert lbm.contains("fn carry(")
+    assert lbm.contains("smag_cs2_18")
+    assert lbm.contains("fn score(") && lbm.contains("fn regrid(")
+    assert lbm.contains("fn remap(") && lbm.contains("fn restrict_cells(")
+    assert lbm.contains("fn advance_half(") && lbm.contains("fn advance_full(")
+    assert lbm.contains("0.5 + 2.0 * (params.tau + calm(p) - 0.5)")
+    assert lbm.contains("countOneBits(mask)")
+    assert lbm.len() <= 32768
+
+    let vort = emit_vorticity_wgsl(ir)?
+    assert balanced_braces(vort) && balanced_parens(vort)
+    assert vort.contains("texture_storage_3d<rgba16float, write>")
+    assert vort.contains("textureStore(fields, p, quantities")
+    assert vort.contains("if ((params.field & 7u) == 3u)") && vort.contains("if ((params.field & 7u) == 4u)")
+    assert vort.contains("textureStore(detail, dest, quantities")
+    assert vort.contains("if (i < cell_count()) { return base_curl(c, i); }")
+    assert vort.contains("min(a, b) < vec3<u32>(cell_count())")
+
+    let pstep = emit_particle_step_wgsl()
+    assert balanced_braces(pstep) && balanced_parens(pstep)
+    assert pstep.contains("fn sample_vel(") && pstep.contains("site(point)")
+    assert pstep.contains("in_fluid(mid) && in_fluid(next_pos)")
+
+    let vol = emit_volume_render_wgsl()
+    assert balanced_braces(vol) && balanced_parens(vol)
+    assert vol.contains("intersect_box")
+    assert vol.contains("turbo_colormap")
+    assert vol.contains("textureSampleLevel(fields, linear_filter")
+    assert vol.contains("textureSampleLevel(detail, linear_filter")
+    assert vol.contains("section_color(in.ndc)")
+    assert vol.contains("fn sample_point()") && vol.contains("on_plane(ru.cam_pos.xy)")
+    assert vol.contains("paint(f, ru.flags.z)") && vol.contains("if (mode != 4u) { return field_color(value, mode); }")
+    assert vol.contains("sqrt(f.y / range)") && vol.contains("sign(f.z) * sqrt(abs(f.z) / range)")
+    assert vol.contains("show_iso")
+
+    let mesh = emit_mesh_render_wgsl()
+    assert balanced_braces(mesh) && balanced_parens(mesh)
+    assert mesh.contains("fwidth(in.bary)")
+
+    let prend = emit_particle_render_wgsl()
+    assert balanced_braces(prend) && balanced_parens(prend)
+
+    let vecr = emit_vector_render_wgsl()
+    assert balanced_braces(vecr) && balanced_parens(vecr)
+    assert vecr.contains("v - facing * dot(v, facing)") && vecr.contains("sample_vel(p)")
+
+    let liner = emit_line_render_wgsl()
+    assert balanced_braces(liner) && balanced_parens(liner)
+}
+
+test "wgsl emitter rejects grids exceeding 256MB D3Q19 buffer limit" {
+    let huge = GridDims { nx: 256, ny: 256, nz: 256 }
+    assert lbm_dist_buffer_bytes(huge) > WEBGPU_MAX_STORAGE_BUFFER_BYTES
+    let res = try validate_lbm_budget(huge)
+    assert res.is_err()
+}

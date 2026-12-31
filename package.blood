@@ -1,0 +1,42 @@
+Package {
+    name: "flow_sim"
+    entry: "flow_sim.main"
+    ffi: Ffi {
+        symbols: [
+            "sim_init",
+            "sim_free",
+            "sim_load_stl",
+            "sim_load_preset",
+            "sim_rebuild",
+            "sim_set_wind",
+            "sim_get_nx",
+            "sim_get_ny",
+            "sim_get_nz",
+            "sim_get_field_len",
+            "sim_get_f_len",
+            "sim_get_domain_info",
+            "sim_get_opening_count",
+            "sim_copy_openings",
+            "sim_get_mesh_vertex_count",
+            "sim_copy_mesh_verts",
+            "sim_get_inlet_cell_count",
+            "sim_copy_inlet_cells",
+            "sim_copy_cell_type",
+            "sim_copy_amr_cells",
+            "sim_copy_moments",
+            "sim_copy_f_src",
+            "sim_copy_rho",
+            "sim_copy_u",
+            "sim_copy_v",
+            "sim_copy_w",
+            "sim_copy_wgsl_lbm",
+            "sim_copy_wgsl_vorticity",
+            "sim_copy_wgsl_particle_step",
+            "sim_copy_wgsl_volume_render",
+            "sim_copy_wgsl_mesh_render",
+            "sim_copy_wgsl_particle_render",
+            "sim_copy_wgsl_vector_render",
+            "sim_copy_wgsl_line_render",
+        ]
+    }
+}

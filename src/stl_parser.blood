@@ -1,0 +1,793 @@
+namespace flow_sim
+
+// Pure STL parser (binary & ASCII), STL-proportional isotropic domain scaling,
+// boundary-loop cavity opening detection, and built-in test meshes.
+
+@derive(Copy, Show)
+pub struct Vec3 {
+    x: f32
+    y: f32
+    z: f32
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn Vec3.len_sq(a: Vec3) -> f32 {
+    a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+pub fn Vec3.len(a: Vec3) -> f32 {
+    a.len_sq().sqrt()
+}
+
+pub fn Vec3.normalize(a: Vec3) -> Vec3 {
+    let l = a.len()
+    if l > 0.0000001 {
+        Vec3 { x: a.x / l, y: a.y / l, z: a.z / l }
+    } else {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    }
+}
+
+@derive(Copy, Show)
+pub struct Triangle {
+    v0: Vec3
+    v1: Vec3
+    v2: Vec3
+    normal: Vec3
+}
+
+@derive(Copy, Show)
+pub struct Aabb {
+    min: Vec3
+    max: Vec3
+}
+
+/// Open port, found from naked boundary-edge loops, or from the cavity of a closed
+/// mesh (`detect_ports`), in which case `edge_count` is 0.
+@derive(Copy, Show)
+pub struct Opening {
+    id: u32
+    centroid: Vec3
+    normal: Vec3
+    radius: f32
+    area: f32
+    edge_count: u32
+}
+
+priv fn read_f32_le(bytes: [u8], at: u64) -> f32 fails { SimError } {
+    if at + 4 > bytes.len() {
+        fail SimError { code: 10, detail: at }
+    }
+    let bits = std.bytes.load_u32_le(bytes, at)
+    let v = std.f32.from_bits(bits)
+    if v.is_nan() || v.is_infinite() {
+        fail SimError { code: 11, detail: at }
+    }
+    v
+}
+
+priv fn read_vec3_le(bytes: [u8], at: u64) -> Vec3 fails { SimError } {
+    let x = read_f32_le(bytes, at)?
+    let y = read_f32_le(bytes, at + 4)?
+    let z = read_f32_le(bytes, at + 8)?
+    Vec3 { x, y, z }
+}
+
+priv fn starts_with_solid(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n' || bytes[i] == '\r') {
+        i += 1
+    }
+    if i + 5 > n {
+        return false
+    }
+    bytes[i] == 's' && bytes[i + 1] == 'o' && bytes[i + 2] == 'l' && bytes[i + 3] == 'i' && bytes[i + 4] == 'd'
+}
+
+priv fn is_binary_stl(bytes: [u8]) -> bool {
+    if bytes.len() < 84 {
+        return false
+    }
+    let tri_count = std.bytes.load_u32_le(bytes, 80).to_u64()
+    let expected = 84 + tri_count * 50
+    bytes.len() == expected
+}
+
+/// Parses either binary or ASCII STL bytes into a contiguous Vec<Triangle>.
+pub fn parse_stl(bytes: [u8]) -> Vec<Triangle> fails { SimError } {
+    if is_binary_stl(bytes) {
+        return parse_binary_stl(bytes)?
+    }
+    if starts_with_solid(bytes) {
+        return parse_ascii_stl(bytes)?
+    }
+    fail SimError { code: 12, detail: bytes.len() }
+}
+
+priv fn compute_face_normal(v0: Vec3, v1: Vec3, v2: Vec3, fallback: Vec3) -> Vec3 {
+    let n = Vec3.cross(Vec3.sub(v1, v0), Vec3.sub(v2, v0))
+    let length = n.len()
+    if length > 0.0 && !length.is_infinite() {
+        Vec3.scale(n, 1.0 / length)
+    } else if fallback.len_sq() > 0.0000001 {
+        fallback.normalize()
+    } else {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    }
+}
+
+pub fn parse_binary_stl(bytes: [u8]) -> Vec<Triangle> fails { SimError } {
+    if bytes.len() < 84 {
+        fail SimError { code: 13, detail: bytes.len() }
+    }
+    let tri_count = std.bytes.load_u32_le(bytes, 80).to_u64()
+    let expected = 84 + tri_count * 50
+    if bytes.len() < expected {
+        fail SimError { code: 14, detail: expected }
+    }
+    let tris: Vec<Triangle> = Vec.with_capacity(tri_count)
+    for i in 0..tri_count {
+        let base = 84 + i * 50
+        let raw_n = read_vec3_le(bytes, base)?
+        let v0 = read_vec3_le(bytes, base + 12)?
+        let v1 = read_vec3_le(bytes, base + 24)?
+        let v2 = read_vec3_le(bytes, base + 36)?
+        let normal = compute_face_normal(v0, v1, v2, raw_n)
+        tris.push(Triangle { v0, v1, v2, normal })
+    }
+    tris
+}
+
+priv fn parse_ascii_vec3(tokens: [str], start: u64, line_no: u64) -> Vec3 fails { SimError } {
+    if start + 3 > tokens.len() {
+        fail SimError { code: 16, detail: line_no }
+    }
+    let x = try { std.num.parse_f64(tokens[start])?.to_f32() } catch { _ => fail SimError { code: 17, detail: line_no } }
+    let y = try { std.num.parse_f64(tokens[start + 1])?.to_f32() } catch { _ => fail SimError { code: 17, detail: line_no } }
+    let z = try { std.num.parse_f64(tokens[start + 2])?.to_f32() } catch { _ => fail SimError { code: 17, detail: line_no } }
+    if x.is_nan() || x.is_infinite() || y.is_nan() || y.is_infinite() || z.is_nan() || z.is_infinite() {
+        fail SimError { code: 18, detail: line_no }
+    }
+    Vec3 { x, y, z }
+}
+
+priv fn split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') {
+            i += 1
+        }
+        let start = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\r' {
+            i += 1
+        }
+        if i > start {
+            let tok: view str = line[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+pub fn parse_ascii_stl(bytes: [u8]) -> Vec<Triangle> fails { SimError } {
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail SimError { code: 15, detail: bytes.len() } }
+    let lines = text.lines()
+    let tris: Vec<Triangle> = []
+    let cur_normal = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let verts: Vec<Vec3> = Vec.with_capacity(3)
+    for li in 0..lines.len() {
+        let toks = split_ws(lines[li])
+        if toks.len() == 0 {
+            continue
+        }
+        let kw = toks[0]
+        if kw == "facet" && toks.len() >= 5 && toks[1] == "normal" {
+            cur_normal = parse_ascii_vec3(toks, 2, li)?
+            verts.clear()
+        } else if kw == "vertex" {
+            let v = parse_ascii_vec3(toks, 1, li)?
+            if verts.len() < 3 {
+                verts.push(v)
+            }
+        } else if kw == "endfacet" {
+            if verts.len() != 3 {
+                fail SimError { code: 19, detail: li }
+            }
+            let normal = compute_face_normal(verts[0], verts[1], verts[2], cur_normal)
+            tris.push(Triangle { v0: verts[0], v1: verts[1], v2: verts[2], normal })
+            verts.clear()
+        }
+    }
+    if tris.len() == 0 {
+        fail SimError { code: 20, detail: 0 }
+    }
+    tris
+}
+
+pub fn vec3_min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f32.min(a.x, b.x)
+        y: std.f32.min(a.y, b.y)
+        z: std.f32.min(a.z, b.z)
+    }
+}
+
+pub fn vec3_max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f32.max(a.x, b.x)
+        y: std.f32.max(a.y, b.y)
+        z: std.f32.max(a.z, b.z)
+    }
+}
+
+pub fn compute_aabb(tris: [Triangle]) -> Aabb fails { SimError } {
+    if tris.len() == 0 {
+        fail SimError { code: 21, detail: 0 }
+    }
+    let mn = tris[0].v0
+    let mx = tris[0].v0
+    for i in 0..tris.len() {
+        let t = tris[i]
+        mn = vec3_min(vec3_min(vec3_min(mn, t.v0), t.v1), t.v2)
+        mx = vec3_max(vec3_max(vec3_max(mx, t.v0), t.v1), t.v2)
+    }
+    Aabb { min: mn, max: mx }
+}
+
+priv fn map_axis(v: Vec3, axis: FlowAxis) -> Vec3 {
+    match axis {
+        .X => Vec3 { x: v.y, y: v.z, z: v.x }
+        .Y => Vec3 { x: v.z, y: v.x, z: v.y }
+        .Z => v
+    }
+}
+
+/// Rotates about the fixed STL axes, first X, then Y, then Z, by angles in degrees.
+pub fn turn_vec(v: Vec3, degrees: Vec3) -> Vec3 {
+    let rad = Vec3.scale(degrees, std.f32.TAU / 360.0)
+    let (s, c) = (std.f32.sin(rad.x), std.f32.cos(rad.x))
+    let a = Vec3 { x: v.x, y: c * v.y - s * v.z, z: s * v.y + c * v.z }
+    s = std.f32.sin(rad.y)
+    c = std.f32.cos(rad.y)
+    let b = Vec3 { x: c * a.x + s * a.z, y: a.y, z: c * a.z - s * a.x }
+    s = std.f32.sin(rad.z)
+    c = std.f32.cos(rad.z)
+    Vec3 { x: c * b.x - s * b.y, y: s * b.x + c * b.y, z: b.z }
+}
+
+pub fn turn_tris(tris: [Triangle], degrees: Vec3) -> Vec<Triangle> {
+    let ex = turn_vec(Vec3 { x: 1.0, y: 0.0, z: 0.0 }, degrees)
+    let ey = turn_vec(Vec3 { x: 0.0, y: 1.0, z: 0.0 }, degrees)
+    let ez = turn_vec(Vec3 { x: 0.0, y: 0.0, z: 1.0 }, degrees)
+    let out: Vec<Triangle> = Vec.with_capacity(tris.len())
+    for i in 0..tris.len() {
+        let t = tris[i]
+        out.push(Triangle {
+            v0: Vec3.add(Vec3.add(Vec3.scale(ex, t.v0.x), Vec3.scale(ey, t.v0.y)), Vec3.scale(ez, t.v0.z))
+            v1: Vec3.add(Vec3.add(Vec3.scale(ex, t.v1.x), Vec3.scale(ey, t.v1.y)), Vec3.scale(ez, t.v1.z))
+            v2: Vec3.add(Vec3.add(Vec3.scale(ex, t.v2.x), Vec3.scale(ey, t.v2.y)), Vec3.scale(ez, t.v2.z))
+            normal: turn_vec(t.normal, degrees)
+        })
+    }
+    out
+}
+
+/// Turns a vector given along the simulation axes about the STL axes.
+pub fn turn_oriented(v: Vec3, axis: FlowAxis, degrees: Vec3) -> Vec3 {
+    // The axis maps are cyclic, so X and Y undo each other.
+    let back: FlowAxis = match axis {
+        .X => .Y
+        .Y => .X
+        .Z => .Z
+    }
+    map_axis(turn_vec(map_axis(v, back), degrees), axis)
+}
+
+/// Maps the chosen flow axis onto +Z using a right-handed cyclic permutation.
+pub fn orient_to_z(tris: [Triangle], axis: FlowAxis) -> Vec<Triangle> {
+    let out: Vec<Triangle> = Vec.with_capacity(tris.len())
+    for i in 0..tris.len() {
+        let t = tris[i]
+        out.push(Triangle {
+            v0: map_axis(t.v0, axis)
+            v1: map_axis(t.v1, axis)
+            v2: map_axis(t.v2, axis)
+            normal: map_axis(t.normal, axis).normalize()
+        })
+    }
+    out
+}
+
+/// Scales the containing simulation volume proportionally to the oriented STL AABB
+/// with isotropic cubic voxels (`dx == dy == dz == h`).
+/// Translates the STL into `[0, lx] x [0, ly] x [0, lz]` without distorting its aspect ratio.
+pub fn build_domain_for_stl(
+    tris: [Triangle],
+    mode: FlowMode,
+    padding: DomainPadding,
+    max_axis_cells: u64,
+    axis: FlowAxis,
+    enclosure: f32 = 1.0,
+) -> (Vec<Triangle>, DomainBox, GridDims) fails { SimError } {
+    let oriented = orient_to_z(tris, axis)
+    let bb = compute_aabb(oriented)?
+    let sx = bb.max.x - bb.min.x
+    let sy = bb.max.y - bb.min.y
+    let sz = bb.max.z - bb.min.z
+    let max_ext = std.f32.max(std.f32.max(sx, sy), sz)
+    if max_ext <= 0.000001 || max_ext.is_infinite() {
+        fail SimError { code: 22, detail: 0 }
+    }
+    let cross_ref = std.f32.max(std.f32.min(sx, sy), max_ext * 0.2)
+
+    // A flat part still pushes air aside over a distance set by its length and width.
+    let side_ref = std.f32.max(cross_ref, 0.5 * std.f32.min(std.f32.max(sx, sy), sz))
+
+    let pad_x = match mode {
+        .External => std.f32.max(padding.lateral, 0.15) * std.f32.max(sx, side_ref)
+        .Internal | .Fan => std.f32.max(padding.lateral, 0.04) * max_ext
+    }
+    let pad_y = match mode {
+        .External => std.f32.max(padding.lateral, 0.15) * std.f32.max(sy, side_ref)
+        .Internal | .Fan => std.f32.max(padding.lateral, 0.04) * max_ext
+    }
+    let pad_z_up = match mode {
+        .External => std.f32.max(padding.upstream, 0.2) * std.f32.max(sz, cross_ref)
+        .Internal | .Fan => std.f32.max(padding.upstream, 0.04) * max_ext
+    }
+    let pad_z_dn = match mode {
+        .External => std.f32.max(padding.downstream, 0.3) * std.f32.max(sz, cross_ref)
+        .Internal | .Fan => std.f32.max(padding.downstream, 0.04) * max_ext
+    }
+
+    let raw_lx = sx + 2.0 * pad_x
+    let raw_ly = sy + 2.0 * pad_y
+    let raw_lz = sz + pad_z_up + pad_z_dn
+    let raw_max = std.f32.max(std.f32.max(raw_lx, raw_ly), raw_lz)
+    // Older JS callers omit the trailing WASM argument, which arrives as NaN.
+    let scale = if enclosure.is_nan() { 1.0 } else { std.f32.clamp(enclosure, 1.0, 3.0) }
+    if (raw_max * scale).is_infinite() || raw_max.is_nan() {
+        fail SimError { code: 22, detail: 0 }
+    }
+
+    let target_max = if max_axis_cells < 16 {
+        16
+    } else if max_axis_cells > 160 {
+        160
+    } else {
+        max_axis_cells
+    }
+    let h = raw_max / target_max.to_f32()
+
+    let nx_f = (raw_lx / h).ceil()
+    let ny_f = (raw_ly / h).ceil()
+    let nz_f = (raw_lz / h).ceil()
+    let nx = std.f32.clamp(nx_f, 12.0, target_max.to_f32()).to_u64()
+    let ny = std.f32.clamp(ny_f, 12.0, target_max.to_f32()).to_u64()
+    let nz = std.f32.clamp(nz_f, 12.0, target_max.to_f32()).to_u64()
+
+    // Enlarge the box after rounding so neither the mesh nor the cell counts change.
+    h *= scale
+    let lx = nx.to_f32() * h
+    let ly = ny.to_f32() * h
+    let lz = nz.to_f32() * h
+
+    // Center X/Y inside the expanded domain; keep upstream/downstream ratio along Z.
+    let shift_x = (lx - sx) * 0.5 - bb.min.x
+    let shift_y = (ly - sy) * 0.5 - bb.min.y
+    let extra_z = lz - sz
+    let up_frac = pad_z_up / (pad_z_up + pad_z_dn)
+    let shift_z = extra_z * up_frac - bb.min.z
+
+    let shifted: Vec<Triangle> = Vec.with_capacity(oriented.len())
+    for i in 0..oriented.len() {
+        let t = oriented[i]
+        shifted.push(Triangle {
+            v0: Vec3 { x: t.v0.x + shift_x, y: t.v0.y + shift_y, z: t.v0.z + shift_z }
+            v1: Vec3 { x: t.v1.x + shift_x, y: t.v1.y + shift_y, z: t.v1.z + shift_z }
+            v2: Vec3 { x: t.v2.x + shift_x, y: t.v2.y + shift_y, z: t.v2.z + shift_z }
+            normal: t.normal
+        })
+    }
+
+    let domain = DomainBox {
+        lx
+        ly
+        lz
+        h
+        stl_min_x: bb.min.x + shift_x
+        stl_min_y: bb.min.y + shift_y
+        stl_min_z: bb.min.z + shift_z
+        stl_max_x: bb.max.x + shift_x
+        stl_max_y: bb.max.y + shift_y
+        stl_max_z: bb.max.z + shift_z
+    }
+    let dims = GridDims { nx, ny, nz }
+    (shifted, domain, dims)
+}
+
+// ---------- Boundary-edge loop detection for cavity openings ----------
+
+@derive(Copy, Eq, Show)
+struct QPoint {
+    x: i32
+    y: i32
+    z: i32
+}
+
+priv fn qpoint_eq(a: QPoint, b: QPoint) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+priv fn qpoint_lt(a: QPoint, b: QPoint) -> bool {
+    if a.x != b.x { return a.x < b.x }
+    if a.y != b.y { return a.y < b.y }
+    a.z < b.z
+}
+
+@derive(Copy, Show)
+struct EdgeRec {
+    a: QPoint
+    b: QPoint
+    pa: Vec3
+    pb: Vec3
+}
+
+priv fn quantize_pt(p: Vec3, inv_tol: f32) -> QPoint {
+    QPoint {
+        x: (p.x * inv_tol).round().to_i32()
+        y: (p.y * inv_tol).round().to_i32()
+        z: (p.z * inv_tol).round().to_i32()
+    }
+}
+
+priv fn make_canonical_edge(p0: Vec3, p1: Vec3, origin: Vec3, inv_tol: f32) -> EdgeRec {
+    let q0 = quantize_pt(Vec3.sub(p0, origin), inv_tol)
+    let q1 = quantize_pt(Vec3.sub(p1, origin), inv_tol)
+    if qpoint_lt(q1, q0) {
+        EdgeRec { a: q1, b: q0, pa: p1, pb: p0 }
+    } else {
+        EdgeRec { a: q0, b: q1, pa: p0, pb: p1 }
+    }
+}
+
+priv fn edge_key_lt(e1: EdgeRec, e2: EdgeRec) -> bool {
+    if !qpoint_eq(e1.a, e2.a) { return qpoint_lt(e1.a, e2.a) }
+    qpoint_lt(e1.b, e2.b)
+}
+
+priv fn edge_key_eq(e1: EdgeRec, e2: EdgeRec) -> bool {
+    qpoint_eq(e1.a, e2.a) && qpoint_eq(e1.b, e2.b)
+}
+
+priv fn sift_down_edge(mut arr: Vec<EdgeRec>, start: u64, end: u64) {
+    let root = start
+    while root * 2 + 1 < end {
+        let child = root * 2 + 1
+        let swap_idx = root
+        if edge_key_lt(arr[swap_idx], arr[child]) {
+            swap_idx = child
+        }
+        if child + 1 < end && edge_key_lt(arr[swap_idx], arr[child + 1]) {
+            swap_idx = child + 1
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp = arr[root]
+        arr[root] = arr[swap_idx]
+        arr[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_edges(mut arr: Vec<EdgeRec>) {
+    let n = arr.len()
+    if n < 2 {
+        return
+    }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        sift_down_edge(mut arr, start, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = arr[0]
+        arr[0] = arr[end]
+        arr[end] = tmp
+        sift_down_edge(mut arr, 0, end)
+    }
+}
+
+pub fn sort_openings_by_area_desc(mut ops: Vec<Opening>) {
+    let n = ops.len()
+    for i in 0..n {
+        let best = i
+        for j in (i + 1)..n {
+            if ops[j].area > ops[best].area * 1.0001 {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = ops[i]
+            ops[i] = ops[best]
+            ops[best] = tmp
+        }
+    }
+    for i in 0..n {
+        ops[i].id = i.to_u32()
+    }
+}
+
+/// Detects open mesh ports/cavity openings by finding undirected edges shared by
+/// exactly 1 triangle, chaining them into boundary loops, and computing each
+/// opening's centroid, outward unit normal, effective radius, and area.
+pub fn detect_openings(tris: [Triangle]) -> Vec<Opening> {
+    if tris.len() == 0 {
+        return []
+    }
+    let bb = try compute_aabb(tris)
+    let .Ok(bounds) = bb else { return [] }
+    let diag = Vec3.sub(bounds.max, bounds.min).len()
+    if diag <= 0.0 || diag.is_infinite() { return [] }
+    let tol = diag * 0.0005
+    let inv_tol = 1.0 / tol
+    let mesh_center = Vec3.scale(Vec3.add(bounds.min, bounds.max), 0.5)
+
+    // Collect all undirected non-degenerate edges.
+    let edges: Vec<EdgeRec> = Vec.with_capacity(tris.len() * 3)
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let e0 = make_canonical_edge(t.v0, t.v1, bounds.min, inv_tol)
+        if !qpoint_eq(e0.a, e0.b) { edges.push(e0) }
+        let e1 = make_canonical_edge(t.v1, t.v2, bounds.min, inv_tol)
+        if !qpoint_eq(e1.a, e1.b) { edges.push(e1) }
+        let e2 = make_canonical_edge(t.v2, t.v0, bounds.min, inv_tol)
+        if !qpoint_eq(e2.a, e2.b) { edges.push(e2) }
+    }
+    if edges.len() == 0 {
+        return []
+    }
+
+    sort_edges(mut edges)
+
+    // Keep only boundary (naked) edges with multiplicity == 1.
+    let boundary: Vec<EdgeRec> = []
+    let i: u64 = 0
+    while i < edges.len() {
+        let j = i + 1
+        while j < edges.len() && edge_key_eq(edges[i], edges[j]) {
+            j += 1
+        }
+        if j - i == 1 {
+            boundary.push(edges[i])
+        }
+        i = j
+    }
+
+    if boundary.len() < 3 {
+        return []
+    }
+
+    // Chain connected boundary edges into loops via simple greedy walk.
+    let visited: Vec<bool> = Vec.filled(boundary.len(), false)
+    let openings: Vec<Opening> = []
+    for start in 0..boundary.len() {
+        if visited[start] {
+            continue
+        }
+        visited[start] = true
+        let loop_pts: Vec<Vec3> = []
+        let e0 = boundary[start]
+        loop_pts.push(e0.pa)
+        let cur_q = e0.b
+        let cur_p = e0.pb
+        let edge_count: u32 = 1
+
+        let progressing = true
+        while progressing {
+            progressing = false
+            loop_pts.push(cur_p)
+            for k in 0..boundary.len() {
+                if visited[k] {
+                    continue
+                }
+                let ek = boundary[k]
+                if qpoint_eq(ek.a, cur_q) {
+                    visited[k] = true
+                    cur_q = ek.b
+                    cur_p = ek.pb
+                    edge_count += 1
+                    progressing = true
+                    break
+                } else if qpoint_eq(ek.b, cur_q) {
+                    visited[k] = true
+                    cur_q = ek.a
+                    cur_p = ek.pa
+                    edge_count += 1
+                    progressing = true
+                    break
+                }
+            }
+            if qpoint_eq(cur_q, e0.a) {
+                break
+            }
+        }
+
+        if !qpoint_eq(cur_q, e0.a) || edge_count < 3 || loop_pts.len() < 3 {
+            continue
+        }
+
+        // Compute centroid
+        let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        for m in 0..loop_pts.len() {
+            sum = Vec3.add(sum, loop_pts[m])
+        }
+        let centroid = Vec3.scale(sum, 1.0 / loop_pts.len().to_f32())
+
+        // Compute Newell area normal vector
+        let n_sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        for m in 0..loop_pts.len() {
+            let p0 = loop_pts[m]
+            let p1 = loop_pts[(m + 1) % loop_pts.len()]
+            n_sum = Vec3 {
+                x: n_sum.x + (p0.y - p1.y) * (p0.z + p1.z)
+                y: n_sum.y + (p0.z - p1.z) * (p0.x + p1.x)
+                z: n_sum.z + (p0.x - p1.x) * (p0.y + p1.y)
+            }
+        }
+        let area = 0.5 * n_sum.len()
+        if area <= tol * tol {
+            continue
+        }
+        let normal = Vec3.scale(n_sum, 0.5 / area)
+        // Point normal outward away from mesh center.
+        let out_dir = Vec3.sub(centroid, mesh_center)
+        if Vec3.dot(normal, out_dir) < 0.0 {
+            normal = Vec3.scale(normal, -1.0)
+        }
+
+        // Effective radius = max distance from centroid
+        let max_r: f32 = 0.0
+        for m in 0..loop_pts.len() {
+            let r = Vec3.sub(loop_pts[m], centroid).len()
+            if r > max_r {
+                max_r = r
+            }
+        }
+        openings.push(Opening {
+            id: 0
+            centroid
+            normal
+            radius: max_r
+            area
+            edge_count
+        })
+    }
+
+    sort_openings_by_area_desc(mut openings)
+    openings
+}
+
+// ---------- Built-in procedural 3D meshes for instant demo & tests ----------
+
+/// Builds a closed UV-sphere centered at `(cx, cy, cz)` with radius `r`.
+pub fn build_sphere_stl(cx: f32, cy: f32, cz: f32, radius: f32, stacks: u64, slices: u64) -> Vec<Triangle> {
+    let tris: Vec<Triangle> = Vec.with_capacity(stacks * slices * 2)
+    for st in 0..stacks {
+        let phi0 = std.f32.PI * st.to_f32() / stacks.to_f32()
+        let phi1 = std.f32.PI * (st + 1).to_f32() / stacks.to_f32()
+        for sl in 0..slices {
+            let th0 = std.f32.TAU * sl.to_f32() / slices.to_f32()
+            let th1 = std.f32.TAU * (sl + 1).to_f32() / slices.to_f32()
+            let p00 = Vec3 {
+                x: cx + radius * std.f32.sin(phi0) * std.f32.cos(th0)
+                y: cy + radius * std.f32.sin(phi0) * std.f32.sin(th0)
+                z: cz + radius * std.f32.cos(phi0)
+            }
+            let p01 = Vec3 {
+                x: cx + radius * std.f32.sin(phi0) * std.f32.cos(th1)
+                y: cy + radius * std.f32.sin(phi0) * std.f32.sin(th1)
+                z: cz + radius * std.f32.cos(phi0)
+            }
+            let p10 = Vec3 {
+                x: cx + radius * std.f32.sin(phi1) * std.f32.cos(th0)
+                y: cy + radius * std.f32.sin(phi1) * std.f32.sin(th0)
+                z: cz + radius * std.f32.cos(phi1)
+            }
+            let p11 = Vec3 {
+                x: cx + radius * std.f32.sin(phi1) * std.f32.cos(th1)
+                y: cy + radius * std.f32.sin(phi1) * std.f32.sin(th1)
+                z: cz + radius * std.f32.cos(phi1)
+            }
+            let n0 = compute_face_normal(p00, p10, p11, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+            let n1 = compute_face_normal(p00, p11, p01, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+            if st + 1 < stacks {
+                tris.push(Triangle { v0: p00, v1: p10, v2: p11, normal: n0 })
+            }
+            if st > 0 {
+                tris.push(Triangle { v0: p00, v1: p11, v2: p01, normal: n1 })
+            }
+        }
+    }
+    tris
+}
+
+/// Builds an open-ended Venturi pipe shell aligned along Z with 2 clean openings
+/// at `z = 0` and `z = length` so opening detection and internal flow work out of the box.
+pub fn build_venturi_pipe_stl(length: f32, r_end: f32, r_throat: f32, rings: u64, sides: u64) -> Vec<Triangle> {
+    let tris: Vec<Triangle> = Vec.with_capacity(rings * sides * 2)
+    for ir in 0..rings {
+        let t0 = ir.to_f32() / rings.to_f32()
+        let t1 = (ir + 1).to_f32() / rings.to_f32()
+        let z0 = t0 * length
+        let z1 = t1 * length
+        let bump0 = std.f32.sin(t0 * std.f32.PI)
+        let bump1 = std.f32.sin(t1 * std.f32.PI)
+        let r0 = r_end - (r_end - r_throat) * bump0 * bump0
+        let r1 = r_end - (r_end - r_throat) * bump1 * bump1
+        for sl in 0..sides {
+            let a0 = std.f32.TAU * sl.to_f32() / sides.to_f32()
+            let a1 = std.f32.TAU * (sl + 1).to_f32() / sides.to_f32()
+            let p00 = Vec3 { x: r0 * std.f32.cos(a0), y: r0 * std.f32.sin(a0), z: z0 }
+            let p01 = Vec3 { x: r0 * std.f32.cos(a1), y: r0 * std.f32.sin(a1), z: z0 }
+            let p10 = Vec3 { x: r1 * std.f32.cos(a0), y: r1 * std.f32.sin(a0), z: z1 }
+            let p11 = Vec3 { x: r1 * std.f32.cos(a1), y: r1 * std.f32.sin(a1), z: z1 }
+            let n0 = compute_face_normal(p00, p01, p11, Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+            let n1 = compute_face_normal(p00, p11, p10, Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+            tris.push(Triangle { v0: p00, v1: p01, v2: p11, normal: n0 })
+            tris.push(Triangle { v0: p00, v1: p11, v2: p10, normal: n1 })
+        }
+    }
+    tris
+}
+
+/// Builds a closed cylinder aligned along Z (handy for tests & external bluff-body demo).
+pub fn build_cylinder_stl(cx: f32, cy: f32, radius: f32, z0: f32, z1: f32, sides: u64) -> Vec<Triangle> {
+    let tris: Vec<Triangle> = Vec.with_capacity(sides * 4)
+    let bot_c = Vec3 { x: cx, y: cy, z: z0 }
+    let top_c = Vec3 { x: cx, y: cy, z: z1 }
+    for i in 0..sides {
+        let a0 = std.f32.TAU * i.to_f32() / sides.to_f32()
+        let a1 = std.f32.TAU * (i + 1).to_f32() / sides.to_f32()
+        let b0 = Vec3 { x: cx + radius * std.f32.cos(a0), y: cy + radius * std.f32.sin(a0), z: z0 }
+        let b1 = Vec3 { x: cx + radius * std.f32.cos(a1), y: cy + radius * std.f32.sin(a1), z: z0 }
+        let t0 = Vec3 { x: cx + radius * std.f32.cos(a0), y: cy + radius * std.f32.sin(a0), z: z1 }
+        let t1 = Vec3 { x: cx + radius * std.f32.cos(a1), y: cy + radius * std.f32.sin(a1), z: z1 }
+        let nx = std.f32.cos((a0 + a1) * 0.5)
+        let ny = std.f32.sin((a0 + a1) * 0.5)
+        tris.push(Triangle { v0: b0, v1: b1, v2: t1, normal: Vec3 { x: nx, y: ny, z: 0.0 } })
+        tris.push(Triangle { v0: b0, v1: t1, v2: t0, normal: Vec3 { x: nx, y: ny, z: 0.0 } })
+        tris.push(Triangle { v0: bot_c, v1: b1, v2: b0, normal: Vec3 { x: 0.0, y: 0.0, z: -1.0 } })
+        tris.push(Triangle { v0: top_c, v1: t0, v2: t1, normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 } })
+    }
+    tris
+}

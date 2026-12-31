@@ -1,0 +1,323 @@
+namespace flow_sim
+
+// CPU reference stepper for 3D D3Q19 LBM with Smagorinsky LES subgrid viscosity,
+// exact half-way bounce-back on STL solid voxels, equilibrium inlet/open BCs,
+// and zero-gradient convective outlet BCs.
+
+priv fn clamp_lbm_u(v: f32) -> f32 {
+    if v.is_nan() || v.is_infinite() {
+        0.0
+    } else {
+        std.f32.clamp(v, -0.25, 0.25)
+    }
+}
+
+/// Performs one pull-stream + BGK-Smagorinsky collide step on CPU.
+pub fn lbm_step_once(mut f: LbmField, params: LbmParams) needs { GpuDispatch } {
+    let dims = f.dims
+    let nx = dims.nx.to_i64()
+    let ny = dims.ny.to_i64()
+    let nz = dims.nz.to_i64()
+    let n = dims.total_cells()
+    let ivx = params.u_inlet * params.inlet_dir_x
+    let ivy = params.u_inlet * params.inlet_dir_y
+    let ivz = params.u_inlet * params.inlet_dir_z
+    let cs2_18 = 18.0 * params.smagorinsky_c * params.smagorinsky_c
+
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let idx = cell_index(dims, x.to_u64(), y.to_u64(), z.to_u64())
+                let ct = f.cell_type[idx]
+
+                if ct == CELL_SOLID {
+                    f.rho[idx] = 1.0
+                    f.u[idx] = 0.0
+                    f.v[idx] = 0.0
+                    f.w[idx] = 0.0
+                    for q in 0..D3Q19_Q {
+                        f.f_dst[q * n + idx] = lbm_eq(q, 1.0, 0.0, 0.0, 0.0)
+                    }
+                    continue
+                }
+
+                if ct == CELL_OPEN || (ct == CELL_INLET && !params.driven && z == 0) {
+                    // See open_air in the shader: waves leave, the undisturbed air outside seeps back in.
+                    let j = cell_index(dims, std.num.max(1, std.num.min(x, nx - 2)).to_u64(), std.num.max(1, std.num.min(y, ny - 2)).to_u64(), std.num.max(1, std.num.min(z, nz - 2)).to_u64())
+                    let r: f32 = 0.0
+                    let m = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                    for q in 0..D3Q19_Q {
+                        let fv = f.f_src[q * n + j]
+                        r += fv
+                        m = Vec3.add(m, Vec3.scale(Vec3 { x: d3q19_cx(q).to_f32(), y: d3q19_cy(q).to_f32(), z: d3q19_cz(q).to_f32() }, fv))
+                    }
+                    let inside = Vec3.scale(m, 1.0 / std.f32.max(r, 0.2))
+                    inside = Vec3 { x: clamp_lbm_u(inside.x), y: clamp_lbm_u(inside.y), z: clamp_lbm_u(inside.z) }
+                    let out = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                    if z == 0 { out.z = -1.0 }
+                    else if z + 1 == nz { out.z = 1.0 }
+                    else if x == 0 { out.x = -1.0 }
+                    else if x + 1 == nx { out.x = 1.0 }
+                    else if y == 0 { out.y = -1.0 }
+                    else { out.y = 1.0 }
+                    let sound: f32 = 0.57735
+                    let far = Vec3 { x: 0.0, y: 0.0, z: params.wind }
+                    let ease = 1.0 / (std.num.max(nx, std.num.max(ny, nz)) - 1).to_f32()
+                    let push = sound * (f.rho[idx] - 1.0)
+                    let speed = Vec3.dot(Vec3 { x: f.u[idx], y: f.v[idx], z: f.w[idx] }, out)
+                    let gap = if z == 0 && params.wind > 0.0 { Vec3.dot(far, out) - speed } else { push }
+                    let leaving = Vec3.dot(inside, out) + sound * (r - 1.0)
+                    let entering = speed - push + 2.0 * ease * gap
+                    let through = 0.5 * (leaving + entering)
+                    let along = if through < 0.0 { far } else { inside }
+                    let v = Vec3.add(along, Vec3.scale(out, through - Vec3.dot(along, out)))
+                    let density = std.f32.clamp(1.0 + 0.5 * (leaving - entering) / sound, 0.5, 1.5)
+                    f.rho[idx] = density
+                    f.u[idx] = v.x
+                    f.v[idx] = v.y
+                    f.w[idx] = v.z
+                    for q in 0..D3Q19_Q {
+                        f.f_dst[q * n + idx] = lbm_eq(q, density, v.x, v.y, v.z)
+                    }
+                    continue
+                }
+
+                if ct == CELL_INLET {
+                    let density: f32 = 1.0
+                    for q in 1..7 {
+                        if !params.driven { break }
+                        let sx = x + d3q19_cx(q)
+                        let sy = y + d3q19_cy(q)
+                        let sz = z + d3q19_cz(q)
+                        if sx < 0 || sx >= nx || sy < 0 || sy >= ny || sz < 0 || sz >= nz { continue }
+                        let nb = cell_index(dims, sx.to_u64(), sy.to_u64(), sz.to_u64())
+                        if f.cell_type[nb] != CELL_FLUID { continue }
+                        let r: f32 = 0.0
+                        for k in 0..D3Q19_Q { r += f.f_src[k * n + nb] }
+                        // A driven source holds its flow against the pressure of the air it pushes.
+                        density = std.f32.clamp(r, 0.5, 1.5)
+                        break
+                    }
+                    f.rho[idx] = density
+                    f.u[idx] = ivx
+                    f.v[idx] = ivy
+                    f.w[idx] = ivz
+                    for q in 0..D3Q19_Q {
+                        f.f_dst[q * n + idx] = lbm_eq(q, density, ivx, ivy, ivz)
+                    }
+                    continue
+                }
+
+                if ct == CELL_OUTLET {
+                    // A bend can put the outlet on a different axis from the inlet.
+                    let src_idx = idx
+                    let inward: u64 = 0
+                    for q in 1..7 {
+                        let sx = x + d3q19_cx(q)
+                        let sy = y + d3q19_cy(q)
+                        let sz = z + d3q19_cz(q)
+                        if sx < 0 || sx >= nx || sy < 0 || sy >= ny || sz < 0 || sz >= nz { continue }
+                        let nb = cell_index(dims, sx.to_u64(), sy.to_u64(), sz.to_u64())
+                        if f.cell_type[nb] == CELL_FLUID {
+                            src_idx = nb
+                            inward = q
+                            break
+                        }
+                    }
+                    // Match the GPU by reading the previous step, independent of traversal order.
+                    let r: f32 = 0.0
+                    let px: f32 = 0.0
+                    let py: f32 = 0.0
+                    let pz: f32 = 0.0
+                    for q in 0..D3Q19_Q {
+                        let fv = f.f_src[q * n + src_idx]
+                        r += fv
+                        px += d3q19_cx(q).to_f32() * fv
+                        py += d3q19_cy(q).to_f32() * fv
+                        pz += d3q19_cz(q).to_f32() * fv
+                    }
+                    let inv = 1.0 / std.f32.max(r, 0.2)
+                    let u_out = clamp_lbm_u(px * inv)
+                    let v_out = clamp_lbm_u(py * inv)
+                    let w_out = clamp_lbm_u(pz * inv)
+                    // Air drawn back in must not feed itself: only pressure may keep it coming.
+                    if d3q19_cx(inward).to_f32() * u_out + d3q19_cy(inward).to_f32() * v_out + d3q19_cz(inward).to_f32() * w_out > 0.0 {
+                        u_out *= 0.9
+                        v_out *= 0.9
+                        w_out *= 0.9
+                    }
+                    f.rho[idx] = 1.0
+                    f.u[idx] = u_out
+                    f.v[idx] = v_out
+                    f.w[idx] = w_out
+                    for q in 0..D3Q19_Q {
+                        f.f_dst[q * n + idx] = lbm_eq(q, 1.0, u_out, v_out, w_out)
+                    }
+                    continue
+                }
+
+                // Pull streaming step with half-way bounce-back from solid neighbors.
+                let fi: [f32; 19] = [0.0; 19]
+                let rho: f32 = 0.0
+                let mx: f32 = 0.0
+                let my: f32 = 0.0
+                let mz: f32 = 0.0
+
+                for q in 0..D3Q19_Q {
+                    let cx = d3q19_cx(q)
+                    let cy = d3q19_cy(q)
+                    let cz = d3q19_cz(q)
+                    let sx = x - cx
+                    let sy = y - cy
+                    let sz = z - cz
+                    let val: f32 = 0.0
+                    if sx < 0 || sx >= nx || sy < 0 || sy >= ny || sz < 0 || sz >= nz {
+                        val = f.f_src[d3q19_opp(q) * n + idx]
+                    } else {
+                        let s_idx = cell_index(dims, sx.to_u64(), sy.to_u64(), sz.to_u64())
+                        if f.cell_type[s_idx] == CELL_SOLID {
+                            // See slide in the shader.
+                            let near = unpack_normal(f.wall[idx])
+                            let far = unpack_normal(f.wall[s_idx])
+                            let v = Vec3 { x: f.u[idx], y: f.v[idx], z: f.w[idx] }
+                            v = Vec3.sub(v, Vec3.scale(near, Vec3.dot(v, near)))
+                            v = Vec3.sub(v, Vec3.scale(far, Vec3.dot(v, far)))
+                            let keep = if f.wall[idx] == 0 || f.wall[s_idx] == 0 { 0.0 } else { Vec3.dot(near, far).abs() * wall_slip(v.len(), 0.5, params.nu) }
+                            let along = Vec3 { x: cx.to_f32(), y: cy.to_f32(), z: cz.to_f32() }
+                            let duct = f.wall[idx] >= SHELTERED
+                            if duct {
+                                let faces: u32 = 0
+                                if cx != 0 && f.cell_type[cell_index(dims, sx.to_u64(), y.to_u64(), z.to_u64())] == CELL_SOLID { faces += 1; along.x = 0.0 }
+                                if cy != 0 && f.cell_type[cell_index(dims, x.to_u64(), sy.to_u64(), z.to_u64())] == CELL_SOLID { faces += 1; along.y = 0.0 }
+                                if cz != 0 && f.cell_type[cell_index(dims, x.to_u64(), y.to_u64(), sz.to_u64())] == CELL_SOLID { faces += 1; along.z = 0.0 }
+                                if faces != 1 { keep = 0.0 }
+                            }
+                            let gain = 6.0 * d3q19_w(q) * f.rho[idx] * keep * Vec3.dot(v, along)
+                            val = f.f_src[d3q19_opp(q) * n + idx] + gain
+                            if duct {
+                                fi[0] -= gain
+                                rho -= gain
+                            }
+                        } else {
+                            val = f.f_src[q * n + s_idx]
+                        }
+                    }
+                    fi[q] = val
+                    rho += val
+                    mx += cx.to_f32() * val
+                    my += cy.to_f32() * val
+                    mz += cz.to_f32() * val
+                }
+
+                let valid = !rho.is_nan() && !rho.is_infinite() && rho > 0.05
+                if !valid {
+                    rho = 1.0
+                    mx = 0.0
+                    my = 0.0
+                    mz = 0.0
+                }
+                let inv_rho = 1.0 / rho
+                let ux = clamp_lbm_u(mx * inv_rho)
+                let uy = clamp_lbm_u(my * inv_rho)
+                let uz = clamp_lbm_u(mz * inv_rho)
+
+                // Compute non-equilibrium stress tensor magnitude for Smagorinsky LES.
+                let feq: [f32; 19] = [0.0; 19]
+                let pxx: f32 = 0.0
+                let pyy: f32 = 0.0
+                let pzz: f32 = 0.0
+                let pxy: f32 = 0.0
+                let pxz: f32 = 0.0
+                let pyz: f32 = 0.0
+                for q in 0..D3Q19_Q {
+                    let eq = lbm_eq(q, rho, ux, uy, uz)
+                    feq[q] = eq
+                    let neq = fi[q] - eq
+                    let cx = d3q19_cx(q).to_f32()
+                    let cy = d3q19_cy(q).to_f32()
+                    let cz = d3q19_cz(q).to_f32()
+                    pxx += cx * cx * neq
+                    pyy += cy * cy * neq
+                    pzz += cz * cz * neq
+                    pxy += cx * cy * neq
+                    pxz += cx * cz * neq
+                    pyz += cy * cz * neq
+                }
+                let pi_sq = pxx * pxx + pyy * pyy + pzz * pzz + 2.0 * (pxy * pxy + pxz * pxz + pyz * pyz)
+                let pi_mag = (2.0 * pi_sq).sqrt()
+                // See calm in the shader.
+                let calm: f32 = 0.0
+                for a in 0..3 {
+                    let last = (if a == 0 { nx } else if a == 1 { ny } else { nz }) - 1
+                    let at = if a == 0 { x } else if a == 1 { y } else { z }
+                    let end = if 2 * at > last { last } else { 0 }
+                    let face = cell_index(dims, (if a == 0 { end } else { x }).to_u64(), (if a == 1 { end } else { y }).to_u64(), (if a == 2 { end } else { z }).to_u64())
+                    if f.cell_type[face] != CELL_OPEN { continue }
+                    let near = std.f32.max(0.0, 1.0 - std.num.min(at, last - at).to_f32() * 8.0 / last.to_f32())
+                    calm = std.f32.max(calm, 0.3 * near * near)
+                }
+                let tau0 = params.tau + calm
+                let tau_eff = 0.5 * (tau0 + (tau0 * tau0 + cs2_18 * pi_mag * inv_rho).sqrt())
+                // See collide in the shader for the 0.8.
+                let omega = 1.0 / std.f32.clamp(tau_eff, 0.5004 + 0.8 * (ux * ux + uy * uy + uz * uz), 2.2)
+
+                let residual: f32 = 0.0
+                for q in 0..D3Q19_Q {
+                    // Regularized: rebuild the non-equilibrium part from its stress alone. This
+                    // drops the grid-scale noise that makes thin, turbulent air unstable. Leaving out the
+                    // compression part damps sound waves without touching vortices.
+                    let cx = d3q19_cx(q).to_f32()
+                    let cy = d3q19_cy(q).to_f32()
+                    let cz = d3q19_cz(q).to_f32()
+                    let along = cx * cx * pxx + cy * cy * pyy + cz * cz * pzz + 2.0 * (cx * cy * pxy + cx * cz * pxz + cy * cz * pyz)
+                    let stress = 4.5 * d3q19_w(q) * (along - (cx * cx + cy * cy + cz * cz) * (pxx + pyy + pzz) / 3.0)
+                    let post = feq[q] + (1.0 - omega) * stress
+                    f.f_dst[q * n + idx] = if post.is_nan() || post.is_infinite() { feq[q] } else { post }
+                    residual += fi[q] - f.f_dst[q * n + idx]
+                }
+                if valid { f.f_dst[idx] += residual }
+
+                f.rho[idx] = std.f32.clamp(rho, 0.5, 1.5)
+                f.u[idx] = ux
+                f.v[idx] = uy
+                f.w[idx] = uz
+            }
+        }
+    }
+
+    std.mem.swap(mut f.f_src, mut f.f_dst)
+
+    // Compute vorticity magnitude |curl u| for visualization/wake detection.
+    for z in 1..(dims.nz - 1) {
+        for y in 1..(dims.ny - 1) {
+            for x in 1..(dims.nx - 1) {
+                let idx = cell_index(dims, x, y, z)
+                if f.cell_type[idx] == CELL_SOLID {
+                    f.vort[idx] = 0.0
+                    continue
+                }
+                let xm = cell_index(dims, x - 1, y, z)
+                let xp = cell_index(dims, x + 1, y, z)
+                let ym = cell_index(dims, x, y - 1, z)
+                let yp = cell_index(dims, x, y + 1, z)
+                let zm = cell_index(dims, x, y, z - 1)
+                let zp = cell_index(dims, x, y, z + 1)
+                let dw_dy = 0.5 * (f.w[yp] - f.w[ym])
+                let dv_dz = 0.5 * (f.v[zp] - f.v[zm])
+                let du_dz = 0.5 * (f.u[zp] - f.u[zm])
+                let dw_dx = 0.5 * (f.w[xp] - f.w[xm])
+                let dv_dx = 0.5 * (f.v[xp] - f.v[xm])
+                let du_dy = 0.5 * (f.u[yp] - f.u[ym])
+                let ox = dw_dy - dv_dz
+                let oy = du_dz - dw_dx
+                let oz = dv_dx - du_dy
+                f.vort[idx] = (ox * ox + oy * oy + oz * oz).sqrt()
+            }
+        }
+    }
+
+    let gx = ((dims.nx + 3) / 4).to_u32()
+    let gy = ((dims.ny + 3) / 4).to_u32()
+    let gz = ((dims.nz + 3) / 4).to_u32()
+    GpuDispatch.dispatch(0, gx, gy, gz)
+}

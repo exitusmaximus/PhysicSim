@@ -1,0 +1,1284 @@
+namespace flow_sim
+
+// Blood IR -> WGSL compute & 3D render shader emitter for D3Q19 LBM + full 3D WebGPU viewer.
+
+pub const WEBGPU_MAX_STORAGE_BUFFER_BYTES: u64 = 268_435_456
+
+pub struct LbmShaderIr {
+    dims: GridDims
+    domain: DomainBox
+    params: LbmParams
+}
+
+pub fn LbmShaderIr.new(dims: GridDims, domain: DomainBox, params: LbmParams) -> LbmShaderIr {
+    LbmShaderIr { dims, domain, params }
+}
+
+pub fn lbm_dist_buffer_bytes(dims: GridDims) -> u64 {
+    dims.total_cells() * D3Q19_Q * 4
+}
+
+pub fn lbm_scalar_buffer_bytes(dims: GridDims) -> u64 {
+    dims.total_cells() * 4
+}
+
+pub fn validate_lbm_budget(dims: GridDims) -> () fails { SimError } {
+    let bytes = lbm_dist_buffer_bytes(dims)
+    if bytes == 0 || bytes > WEBGPU_MAX_STORAGE_BUFFER_BYTES {
+        fail SimError { code: 40, detail: bytes }
+    }
+}
+
+priv fn push_sim_uniforms_wgsl(mut out: str) {
+    out.push("struct SimUniforms {\n")
+    out.push("  nx: u32,\n  ny: u32,\n  nz: u32,\n  num_inlet_cells: u32,\n")
+    out.push("  inlet_vx: f32,\n  inlet_vy: f32,\n  inlet_vz: f32,\n  u_inlet: f32,\n")
+    out.push("  tau: f32,\n  smag_cs2_18: f32,\n  lx: f32,\n  ly: f32,\n")
+    out.push("  lz: f32,\n  h: f32,\n  step_idx: u32,\n  particle_dt: f32,\n")
+    out.push("  inlet_dir_x: f32,\n  inlet_dir_y: f32,\n  inlet_dir_z: f32,\n  trail_len: u32,\n")
+    out.push("  capacity: u32,\n  wake_start: f32,\n  driven: u32,\n  wind: f32,\n  field: u32,\n  nu: f32,\n")
+    out.push("};\n\n")
+}
+
+priv fn push_d3q19_tables_wgsl(mut out: str) {
+    out.push("const CX = array<i32, 19>(0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0);\n")
+    out.push("const CY = array<i32, 19>(0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1);\n")
+    out.push("const CZ = array<i32, 19>(0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, -1, 1);\n")
+    out.push("const OPP = array<u32, 19>(0u, 2u, 1u, 4u, 3u, 6u, 5u, 8u, 7u, 10u, 9u, 12u, 11u, 14u, 13u, 16u, 15u, 18u, 17u);\n")
+    out.push("const WI = array<f32, 19>(\n")
+    out.push("  0.33333334,\n")
+    out.push("  0.05555556, 0.05555556, 0.05555556, 0.05555556, 0.05555556, 0.05555556,\n")
+    out.push("  0.02777778, 0.02777778, 0.02777778, 0.02777778, 0.02777778, 0.02777778,\n")
+    out.push("  0.02777778, 0.02777778, 0.02777778, 0.02777778, 0.02777778, 0.02777778\n")
+    out.push(");\n\n")
+    out.push("fn lbm_eq(q: u32, rho: f32, ux: f32, uy: f32, uz: f32) -> f32 {\n")
+    out.push("  let cu = f32(CX[q]) * ux + f32(CY[q]) * uy + f32(CZ[q]) * uz;\n")
+    out.push("  let u2 = ux * ux + uy * uy + uz * uz;\n")
+    out.push("  return WI[q] * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * u2);\n")
+    out.push("}\n\n")
+}
+
+priv fn push_grid_wgsl(mut out: str) {
+    out.push("""
+        struct Block { slot: u32, score: u32 }
+        struct Grid {
+          count: u32, promoted: u32, retired: u32, capacity: u32,
+          owners: array<u32, 1024>,
+          blocks: array<Block>,
+        }
+
+        fn flat(p: vec3<u32>, dims: vec3<u32>) -> u32 {
+          return (p.z * dims.y + p.y) * dims.x + p.x;
+        }
+
+        fn coords(i: u32, dims: vec3<u32>) -> vec3<u32> {
+          return vec3<u32>(i % dims.x, (i / dims.x) % dims.y, i / (dims.x * dims.y));
+        }
+
+        fn block_dims(dims: vec3<u32>) -> vec3<u32> {
+          return (dims + 3u) / 4u;
+        }
+        """)
+    out.push("\n")
+}
+
+priv fn push_tile_wgsl(mut out: str) {
+    out.push("""
+        fn tile(slot: u32) -> vec3<u32> {
+          return vec3<u32>(slot % 8u, (slot / 8u) % 8u, slot / 64u) * 10u;
+        }
+        """)
+    out.push("\n")
+}
+
+priv fn push_site_wgsl(mut out: str) {
+    out.push("""
+        const WALL = 0xffffffffu;
+
+        fn size() -> vec3<u32> {
+          return vec3<u32>(params.nx, params.ny, params.nz);
+        }
+
+        fn cell_count() -> u32 {
+          return params.nx * params.ny * params.nz;
+        }
+
+        fn at(p: vec3<u32>) -> u32 {
+          return (p.z * params.ny + p.y) * params.nx + p.x;
+        }
+
+        fn child(k: u32) -> vec3<i32> {
+          return vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
+        }
+
+        // A wet child points to its own fine state or its parent's single coarse state.
+        fn site(p: vec3<i32>) -> u32 {
+          let c = vec3<u32>(p) / 2u;
+          if (any(c >= size())) { return WALL; }
+          let i = at(c);
+          let k = u32((p.x & 1) + 2 * (p.y & 1) + 4 * (p.z & 1));
+          if ((cell_type[i] & (8u << k)) == 0u) { return WALL; }
+          let base = address[i].x;
+          return select(base + k, i, base == i);
+        }
+        """)
+    out.push("\n")
+}
+
+/// Emits `lbm_step.wgsl`: full 3D D3Q19 pull-stream + BGK-Smagorinsky collide
+/// with half-way bounce-back on STL solid cells.
+pub fn emit_lbm_step_wgsl(ir: LbmShaderIr) -> str fails { SimError } {
+    validate_lbm_budget(ir.dims)?
+    let out: str = ""
+    out.push("// Generated by flow_sim (Blood IR -> WGSL): lbm_step.wgsl\n")
+    push_sim_uniforms_wgsl(mut out)
+    push_d3q19_tables_wgsl(mut out)
+    push_grid_wgsl(mut out)
+    out.push("""
+        @group(0) @binding(0) var<uniform> params: SimUniforms;
+        @group(0) @binding(1) var<storage, read> cell_type: array<u32>;
+        @group(0) @binding(2) var<storage, read> f_src: array<f32>;
+        @group(0) @binding(3) var<storage, read_write> f_dst: array<f32>;
+        @group(0) @binding(4) var<storage, read_write> moments: array<vec4<f32>>;
+        @group(0) @binding(5) var<storage, read_write> grid: Grid;
+        @group(0) @binding(6) var<storage, read_write> fine_src: array<f32>;
+        @group(0) @binding(7) var<storage, read_write> half_step: array<f32>;
+        @group(0) @binding(8) var<storage, read_write> fine_dst: array<f32>;
+        @group(0) @binding(9) var<storage, read_write> address: array<vec2<u32>>;
+        struct Carry { nx: u32, ny: u32, nz: u32, h: f32, dx: f32, dy: f32, dz: f32 };
+        @group(0) @binding(10) var<uniform> old: Carry;
+        @group(0) @binding(11) var<storage, read> old_type: array<u32>;
+        @group(0) @binding(12) var<storage, read> old_moments: array<vec4<f32>>;
+        """)
+    out.push("\n")
+    push_site_wgsl(mut out)
+    out.push("""
+        // Start a turned part in the air of the previous grid instead of from rest.
+        // shortcut: carries the base grid only, so detail finer than a base cell has to
+        // form again. Carry the fine blocks too if live turning smears wakes too much.
+        @compute @workgroup_size(4, 4, 4)
+        fn carry(@builtin(global_invocation_id) p: vec3<u32>) {
+          if (any(p >= size())) { return; }
+          let i = at(p);
+          let dims = vec3<u32>(old.nx, old.ny, old.nz);
+          var m = vec4<f32>(0.0, 0.0, params.wind, 1.0);
+          if ((cell_type[i] & 7u) == 1u) { m.z = 0.0; }
+          else {
+            let g = ((vec3<f32>(p) + 0.5) * params.h + vec3<f32>(old.dx, old.dy, old.dz)) / old.h - 0.5;
+            if (all(g >= vec3<f32>(0.0)) && all(g <= vec3<f32>(dims - 1u))) {
+              let low = min(vec3<u32>(g), dims - 2u);
+              let t = g - vec3<f32>(low);
+              var sum = vec4<f32>(0.0);
+              var weight = 0.0;
+              for (var k = 0u; k < 8u; k++) {
+                let offset = vec3<u32>(child(k));
+                let q = low + offset;
+                let j = (q.z * dims.y + q.y) * dims.x + q.x;
+                if ((old_type[j] & 7u) == 1u) { continue; }
+                let w = select(1.0 - t, t, offset == vec3<u32>(1u));
+                sum += w.x * w.y * w.z * old_moments[j];
+                weight += w.x * w.y * w.z;
+              }
+              // Air uncovered by the part starts at rest.
+              m = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), sum / max(weight, 0.001), weight > 0.001);
+            }
+          }
+          moments[i] = m;
+          for (var q = 0u; q < 19u; q++) { f_dst[q * cell_count() + i] = lbm_eq(q, m.w, m.x, m.y, m.z); }
+        }
+
+        fn direction(q: u32) -> vec3<i32> {
+          return vec3<i32>(CX[q], CY[q], CZ[q]);
+        }
+
+        fn velocities(rho: f32, momentum: vec3<f32>) -> vec3<f32> {
+          let v = momentum * (1.0 / max(rho, 0.05));
+          return clamp(select(vec3<f32>(0.0), v, v == v), vec3<f32>(-0.25), vec3<f32>(0.25));
+        }
+
+        struct State {
+          f: array<f32, 19>,
+          hydro: vec4<f32>,
+        }
+
+        fn collide(fi: array<f32, 19>, tau: f32) -> State {
+          var rho = 0.0;
+          var momentum = vec3<f32>(0.0);
+          for (var q = 0u; q < 19u; q++) {
+            rho += fi[q];
+            momentum += vec3<f32>(direction(q)) * fi[q];
+          }
+          let valid = rho > 0.05;
+          if (!valid) { rho = 1.0; momentum = vec3<f32>(0.0); }
+          let u = velocities(rho, momentum);
+          var state: State;
+          state.hydro = vec4<f32>(u, clamp(rho, 0.5, 1.5));
+          var diag = vec3<f32>(0.0);
+          var shear = vec3<f32>(0.0);
+          for (var q = 0u; q < 19u; q++) {
+            let eq = lbm_eq(q, rho, u.x, u.y, u.z);
+            state.f[q] = eq;
+            let c = vec3<f32>(direction(q));
+            diag += c * c * (fi[q] - eq);
+            shear += c * c.yzx * (fi[q] - eq);
+          }
+          let stress = sqrt(2.0 * (dot(diag, diag) + 2.0 * dot(shear, shear)));
+          let eff = 0.5 * (tau + sqrt(tau * tau + params.smag_cs2_18 * stress / rho));
+          // In air this thin, ripples under three cells long feed on fast flow. They die out from
+          // 0.75 u^2 on (linear stability of this collision, worst for flow along a grid axis).
+          let omega = 1.0 / clamp(eff, 0.5004 + 0.8 * dot(u, u), max(2.2, tau));
+          var residual = 0.0;
+          for (var q = 0u; q < 19u; q++) {
+            // Regularized: rebuild the non-equilibrium part from its stress alone. This
+            // drops the grid-scale noise that makes thin, turbulent air unstable. Leaving out the
+            // compression part damps sound waves without touching vortices.
+            let c = vec3<f32>(direction(q));
+            let along = dot(c * c, diag) + 2.0 * dot(c * c.yzx, shear);
+            let post = state.f[q] + (1.0 - omega) * 4.5 * WI[q] * (along - dot(c, c) * (diag.x + diag.y + diag.z) / 3.0);
+            state.f[q] = select(state.f[q], post, post == post);
+            residual += fi[q] - state.f[q];
+          }
+          // Return collision roundoff to the rest population without adding momentum.
+          if (valid) { state.f[0] += residual; }
+          return state;
+        }
+
+        // The box ends the simulation, not the air. Holding speed or pressure fixed on its faces would
+        // echo sound like a wall, so split the air there into the wave going out, taken from inside,
+        // and the one coming in, which only drifts slowly towards the undisturbed air outside.
+        fn open_air(p: vec3<u32>, before: vec4<f32>, inside: vec4<f32>) -> vec4<f32> {
+          let last = size() - 1u;
+          var n = vec3<f32>(0.0);
+          if (p.z == 0u) { n.z = -1.0; } else if (p.z == last.z) { n.z = 1.0; }
+          else if (p.x == 0u) { n.x = -1.0; } else if (p.x == last.x) { n.x = 1.0; }
+          else if (p.y == 0u) { n.y = -1.0; } else { n.y = 1.0; }
+          let sound = 0.57735;
+          let far = vec3<f32>(0.0, 0.0, params.wind);
+          // Much slower and the pressure in the box wanders and shakes the wake, much faster and the faces echo.
+          let ease = 1.0 / f32(max(last.x, max(last.y, last.z)));
+          let push = sound * (before.w - 1.0);
+          let speed = dot(before.xyz, n);
+          // The upstream face settles at the wind speed, the others at the outside pressure.
+          let gap = select(push, dot(far, n) - speed, n.z < 0.0 && params.wind > 0.0);
+          let leaving = dot(inside.xyz, n) + sound * (inside.w - 1.0);
+          let entering = speed - push + 2.0 * ease * gap;
+          let through = 0.5 * (leaving + entering);
+          let along = select(inside.xyz, far, through < 0.0);
+          return vec4<f32>(along + n * (through - dot(along, n)), clamp(1.0 + 0.5 * (leaving - entering) / sound, 0.5, 1.5));
+        }
+
+        // Thicker air in front of the open faces calms vortices there, which the faces would
+        // otherwise mistake for sound and turn into false pressure.
+        fn calm(p: vec3<u32>) -> f32 {
+          var extra = 0.0;
+          for (var a = 0u; a < 3u; a++) {
+            let last = size()[a] - 1u;
+            var face = p;
+            face[a] = select(0u, last, 2u * p[a] > last);
+            if ((cell_type[at(face)] & 7u) != 4u) { continue; }
+            let near = max(0.0, 1.0 - f32(min(p[a], last - p[a])) * 8.0 / f32(last));
+            extra = max(extra, 0.3 * near * near);
+          }
+          return extra;
+        }
+
+        fn boundary(p: vec3<u32>, i: u32, ct: u32) {
+          var v = vec3<f32>(params.inlet_vx, params.inlet_vy, params.inlet_vz);
+          var density = 1.0;
+          if (ct == 1u) { v = vec3<f32>(0.0); }
+          // A fan delivers its flow against back pressure: take the pressure of the air it pushes.
+          let driven = ct == 2u && params.driven != 0u;
+          let face = ct == 4u || (ct == 2u && !driven);
+          if (ct == 3u || face || driven) {
+            var j = i;
+            var inward = vec3<f32>(0.0);
+            if (face) { j = at(clamp(p, vec3<u32>(1u), size() - 2u)); }
+            else {
+              // The outlet can be on a different axis from the inlet.
+              for (var q = 1u; q <= 6u; q++) {
+                let nb = vec3<u32>(vec3<i32>(p) + direction(q));
+                if (any(nb >= size())) { continue; }
+                if ((cell_type[at(nb)] & 7u) == 0u) { j = at(nb); inward = vec3<f32>(direction(q)); break; }
+              }
+            }
+            var rho = 0.0;
+            var momentum = vec3<f32>(0.0);
+            for (var q = 0u; q < 19u; q++) {
+              let f = f_src[q * cell_count() + j];
+              rho += f;
+              momentum += vec3<f32>(direction(q)) * f;
+            }
+            if (driven) { density = clamp(rho, 0.5, 1.5); }
+            else {
+              v = velocities(max(rho, 0.2), momentum);
+              if (face) {
+                let open = open_air(p, moments[i], vec4<f32>(v, rho));
+                v = open.xyz;
+                density = open.w;
+              }
+              // Air drawn back in must not feed itself: only pressure may keep it coming.
+              else if (dot(v, inward) > 0.0) { v *= 0.9; }
+            }
+          }
+          moments[i] = vec4<f32>(v, density);
+          for (var q = 0u; q < 19u; q++) {
+            f_dst[q * cell_count() + i] = lbm_eq(q, density, v.x, v.y, v.z);
+          }
+        }
+
+        // One workgroup scores a 4^3 parent block. Ignore solid neighbours in the
+        // gradient test: geometry already contributes a separate surface score.
+        var<workgroup> steepness: atomic<u32>;
+        var<workgroup> near_wall: atomic<u32>;
+
+        @compute @workgroup_size(4, 4, 4)
+        fn score(@builtin(global_invocation_id) p: vec3<u32>,
+                 @builtin(workgroup_id) b: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+          if (all(p < size())) {
+            let i = at(p);
+            if ((cell_type[i] & 7u) == 0u) {
+              if ((cell_type[i] & 2048u) != 0u) { atomicAdd(&near_wall, 1u); }
+              let v = moments[i].xyz;
+              var diff = 0.0;
+              var rotation = vec3<f32>(0.0);
+              for (var q = 1u; q <= 6u; q++) {
+                let c = vec3<u32>(vec3<i32>(p) + direction(q));
+                if (all(c < size()) && (cell_type[at(c)] & 7u) == 0u) {
+                  let dv = moments[at(c)].xyz - v;
+                  diff = max(diff, dot(dv, dv));
+                  rotation += cross(vec3<f32>(direction(q)), dv);
+                }
+              }
+              // Keep a rotating velocity deficit downstream competitive with wall shear.
+              let deficit = select(0.0, max(0.0, params.wind - v.z), f32(p.z) + 0.5 >= params.wake_start);
+              let change = sqrt(diff) + sqrt(2.0 * length(rotation) * deficit);
+              atomicMax(&steepness, u32(min(200.0, 100.0 * change / params.u_inlet)));
+            }
+          }
+          workgroupBarrier();
+          if (lane == 0u) {
+            let i = flat(b, block_dims(size()));
+            let keep = grid.blocks[i].slot != 0u;
+            let walls = atomicLoad(&near_wall);
+            var priority = atomicLoad(&steepness);
+            if (walls != 0u) { priority += 18u + min(22u, walls); }
+            if (priority < select(10u, 5u, keep)) { priority = 0u; }
+            else if (keep) { priority += 5u; }
+            grid.blocks[i].score = priority;
+          }
+        }
+
+        // Counting sort gives a deterministic cutoff without a field readback. Surviving
+        // blocks keep their slots and only new slots need prolongation.
+        var<workgroup> bins: array<u32, 256>;
+        const FRESH = 0x80000000u;
+
+        @compute @workgroup_size(1)
+        fn regrid() {
+          let total = arrayLength(&grid.blocks);
+          for (var i = 0u; i < total; i++) { bins[grid.blocks[i].score]++; }
+          var remaining = grid.capacity;
+          for (var j = 255u; j > 0u; j--) {
+            bins[j] = min(bins[j], remaining);
+            remaining -= bins[j];
+          }
+          bins[0] = 0u;
+          grid.count = grid.capacity - remaining;
+          grid.promoted = 0u;
+          grid.retired = 0u;
+          for (var i = 0u; i < total; i++) {
+            let b = grid.blocks[i];
+            if (bins[b.score] > 0u) {
+              bins[b.score]--;
+              if (b.slot != 0u) { grid.owners[b.slot - 1u] = i + 1u; }
+            } else {
+              if (b.slot != 0u) {
+                grid.owners[b.slot - 1u] = 0u;
+                grid.retired++;
+              }
+              grid.blocks[i].slot = 0u;
+              grid.blocks[i].score = 0u;
+            }
+          }
+          var next = 0u;
+          for (var i = 0u; i < total; i++) {
+            if (grid.blocks[i].score == 0u || grid.blocks[i].slot != 0u) { continue; }
+            while (next < grid.capacity && grid.owners[next] != 0u) { next++; }
+            if (next == grid.capacity) { break; }
+            grid.blocks[i].slot = next + 1u;
+            grid.owners[next] = FRESH | (i + 1u);
+            grid.promoted++;
+            next++;
+          }
+        }
+
+        fn slot_at(c: vec3<u32>) -> u32 {
+          return grid.blocks[flat(c / 4u, block_dims(size()))].slot;
+        }
+
+        fn fine_count() -> u32 {
+          return params.capacity * 512u;
+        }
+
+        // Rebuild the sparse lookup and mark links needing subcell streaming only
+        // when the grid changes. A diagonal can also cross either axial neighbour.
+        @compute @workgroup_size(4, 4, 4)
+        fn remap(@builtin(global_invocation_id) p: vec3<u32>) {
+          if (any(p >= size())) { return; }
+          let i = at(p);
+          address[i] = vec2<u32>(i, 0u);
+          if ((cell_type[i] & 7u) != 0u) { return; }
+          let slot = slot_at(p);
+          if (slot != 0u) {
+            let base = (slot - 1u) * 512u + flat(p % 4u, vec3<u32>(4u)) * 8u;
+            address[i].x = cell_count() + base;
+            if ((grid.owners[slot - 1u] & FRESH) != 0u) {
+              for (var k = 0u; k < 8u; k++) {
+                if ((cell_type[i] & (8u << k)) == 0u) { continue; }
+                for (var q = 0u; q < 19u; q++) {
+                  fine_src[q * fine_count() + base + k] = f_src[q * cell_count() + i];
+                }
+                moments[cell_count() + base + k] = moments[i];
+              }
+            }
+            return;
+          }
+          var links = 0u;
+          if ((cell_type[i] & 2040u) != 2040u) { links = 0x7fffeu; }
+          else {
+            for (var q = 1u; q < 19u; q++) {
+              let c = vec3<u32>(vec3<i32>(p) - direction(q));
+              if (any(c >= size()) || (cell_type[at(c)] & 2040u) != 2040u || slot_at(c) != 0u) {
+                links |= 1u << q;
+                if (q <= 6u) {
+                  for (var j = 7u; j < 19u; j++) {
+                    if (dot(vec3<f32>(direction(q)), vec3<f32>(direction(j))) > 0.0) { links |= 1u << j; }
+                  }
+                }
+              }
+            }
+          }
+          address[i].y = links;
+        }
+
+        fn block_parent(slot: u32, local: u32) -> vec3<u32> {
+          let owner = grid.owners[slot] & ~FRESH;
+          if (owner == 0u) { return size(); }
+          return coords(owner - 1u, block_dims(size())) * 4u + coords(local, vec3<u32>(4u));
+        }
+
+        fn previous(i: u32, q: u32) -> f32 {
+          if (i < cell_count()) { return f_src[q * cell_count() + i]; }
+          return fine_src[q * fine_count() + i - cell_count()];
+        }
+
+        fn wall_normal(i: u32) -> vec3<f32> {
+          let bits = cell_type[i] >> 12u;
+          if (bits == 0u) { return vec3<f32>(0.0); }
+          return normalize(vec3<f32>(vec3<u32>(bits, bits >> 6u, bits >> 12u) & vec3<u32>(63u)) - 32.0);
+        }
+
+        // What slide adds in a duct, to take it back at rest: there no air may appear or vanish.
+        var<private> gained: f32;
+
+        // What air coming off a wall gains because it slides along the real surface, which the
+        // steps of the grid only approximate. The thin layer of slow air on that surface is far below
+        // the grid at high Reynolds numbers, so its friction comes from the Werner-Wengle wall law.
+        // Where the grid does resolve that layer, the air sticks to the wall. Sharp turns of the surface
+        // hold it back too.
+        // shortcut: the 0.8 is calibrated on the drag of a sphere and a cube and the lift of a wing. It stands
+        // in for the layer slowing down and letting go; track that layer if stall angles must be exact.
+        fn slide(p: vec3<i32>, i: u32, q: u32) -> f32 {
+          let here = vec3<u32>(p) / 2u;
+          let there = vec3<u32>(p - direction(q)) / 2u;
+          if (any(there >= size())) { return 0.0; }
+          let near = wall_normal(at(here));
+          let far = wall_normal(at(there));
+          if (all(near == vec3<f32>(0.0)) || all(far == vec3<f32>(0.0))) { return 0.0; }
+          var v = moments[i].xyz;
+          v -= near * dot(v, near);
+          v -= far * dot(v, far);
+          let u = length(v);
+          let re = u * select(0.5, 0.25, i >= cell_count()) / params.nu;
+          if (re < 25.0) { return 0.0; }
+          let depth = select(pow(re / 8.3, 0.875), sqrt(re), re < 139.0);
+          let ratio = re / depth;
+          let keep = 0.8 * abs(dot(near, far)) * clamp((depth - 5.0) / 25.0, 0.0, 1.0) * max(0.0, 1.0 - 3.0 * u / (ratio * ratio));
+          let gain = 6.0 * WI[q] * moments[i].w * keep;
+          // Outside, air follows the true surface through the steps of the grid. What the front of one
+          // step takes in, the flat part behind it gives back, but not exactly.
+          if ((cell_type[at(here)] & 0x40000000u) == 0u) { return gain * dot(v, vec3<f32>(direction(q))); }
+          // In a duct it slides along the grid face that was hit only, so that none is lost.
+          var along = vec3<f32>(0.0);
+          var faces = 0u;
+          for (var a = 0u; a < 3u; a++) {
+            var step = vec3<i32>(0);
+            step[a] = direction(q)[a];
+            if (step[a] == 0) { continue; }
+            if (site(p - step) == WALL) { faces += 1u; } else { along[a] = f32(step[a]); }
+          }
+          if (faces != 1u) { return 0.0; }
+          gained += gain * dot(v, along);
+          return gain * dot(v, along);
+        }
+
+        // Follow the same two half-links for a fine destination and an uncovered
+        // coarse destination. An unrefined midpoint streams through without collision.
+        fn incoming(p: vec3<i32>, i: u32, q: u32) -> f32 {
+          let d = direction(q);
+          let mid = site(p - d);
+          if (mid == WALL) {
+            if (i >= cell_count()) { return half_step[OPP[q] * fine_count() + i - cell_count()] + slide(p, i, q); }
+            return previous(i, OPP[q]) + slide(p, i, q);
+          }
+          if (mid >= cell_count()) { return half_step[q * fine_count() + mid - cell_count()]; }
+          let src = site(p - 2 * d);
+          if (src == WALL) { return previous(i, OPP[q]) + slide(p - d, i, q); }
+          return previous(src, q);
+        }
+
+        fn fine_step(gid: vec3<u32>, first: bool) {
+          let p = block_parent(gid.y, gid.x / 8u);
+          if (any(p >= size()) || (cell_type[at(p)] & 7u) != 0u) { return; }
+          let k = gid.x % 8u;
+          if ((cell_type[at(p)] & (8u << k)) == 0u) { return; }
+          let pos = 2 * vec3<i32>(p) + child(k);
+          let i = cell_count() + gid.y * 512u + gid.x;
+          var fi: array<f32, 19>;
+          for (var q = 0u; q < 19u; q++) {
+            if (first) {
+              let j = site(pos - direction(q));
+              if (j == WALL) { fi[q] = previous(i, OPP[q]) + slide(pos, i, q); }
+              else { fi[q] = previous(j, q); }
+            } else {
+              fi[q] = incoming(pos, i, q);
+            }
+          }
+          fi[0] -= gained;
+          // With both dx and dt halved, lattice viscosity doubles.
+          let state = collide(fi, 0.5 + 2.0 * (params.tau + calm(p) - 0.5));
+          for (var q = 0u; q < 19u; q++) {
+            let dst = q * fine_count() + i - cell_count();
+            if (first) { half_step[dst] = state.f[q]; }
+            else { fine_dst[dst] = state.f[q]; }
+          }
+          if (!first) { moments[i] = state.hydro; }
+        }
+
+        @compute @workgroup_size(64)
+        fn advance_half(@builtin(global_invocation_id) gid: vec3<u32>) {
+          fine_step(gid, true);
+        }
+
+        @compute @workgroup_size(64)
+        fn advance_full(@builtin(global_invocation_id) gid: vec3<u32>) {
+          fine_step(gid, false);
+        }
+
+        @compute @workgroup_size(4, 4, 4)
+        fn main(@builtin(global_invocation_id) p: vec3<u32>) {
+          if (any(p >= size())) { return; }
+          let i = at(p);
+          let ct = cell_type[i] & 7u;
+          if (ct != 0u) { boundary(p, i, ct); return; }
+          var links = 0u;
+          if (params.capacity != 0u) {
+            if (address[i].x != i) { return; }
+            links = address[i].y;
+          }
+          let n = cell_count();
+          var fi: array<f32, 19>;
+          for (var q = 0u; q < 19u; q++) {
+            if ((links & (1u << q)) != 0u) {
+              let mask = (cell_type[i] >> 3u) & 255u;
+              var sum = 0.0;
+              let before = gained;
+              for (var k = 0u; k < 8u; k++) {
+                if ((mask & (1u << k)) != 0u) { sum += incoming(2 * vec3<i32>(p) + child(k), i, q); }
+              }
+              fi[q] = sum / f32(countOneBits(mask));
+              gained = before + (gained - before) / f32(countOneBits(mask));
+            } else {
+              let c = vec3<u32>(vec3<i32>(p) - direction(q));
+              if (any(c >= size()) || (cell_type[at(c)] & 7u) == 1u) { fi[q] = f_src[OPP[q] * n + i] + slide(2 * vec3<i32>(p) + max(-direction(q), vec3<i32>(0)), i, q); }
+              else { fi[q] = f_src[q * n + at(c)]; }
+            }
+          }
+          fi[0] -= gained;
+          let state = collide(fi, params.tau + calm(p));
+          for (var q = 0u; q < 19u; q++) { f_dst[q * n + i] = state.f[q]; }
+          moments[i] = state.hydro;
+        }
+
+        // Keep the covered parents synchronized. Retiring a block then needs no copy.
+        @compute @workgroup_size(64)
+        fn restrict_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
+          let p = block_parent(gid.y, gid.x);
+          if (any(p >= size())) { return; }
+          let i = at(p);
+          if ((cell_type[i] & 7u) != 0u) { return; }
+          let mask = (cell_type[i] >> 3u) & 255u;
+          let base = gid.y * 512u + gid.x * 8u;
+          let volume = f32(countOneBits(mask));
+          var rho = 0.0;
+          var momentum = vec3<f32>(0.0);
+          for (var q = 0u; q < 19u; q++) {
+            var sum = 0.0;
+            for (var k = 0u; k < 8u; k++) {
+              if ((mask & (1u << k)) != 0u) { sum += fine_dst[q * fine_count() + base + k]; }
+            }
+            let mean = sum / volume;
+            f_dst[q * cell_count() + i] = mean;
+            rho += mean;
+            momentum += vec3<f32>(direction(q)) * mean;
+          }
+          moments[i] = vec4<f32>(velocities(rho, momentum), clamp(rho, 0.5, 1.5));
+        }
+        """)
+    out.push("\n")
+    out
+}
+
+/// Emits `vorticity.wgsl`: packs speed, curl magnitude, relative pressure and the fluid mask for trilinear filtering.
+pub fn emit_vorticity_wgsl(ir: LbmShaderIr) -> str fails { SimError } {
+    validate_lbm_budget(ir.dims)?
+    let out: str = ""
+    out.push("// Generated by flow_sim (Blood IR -> WGSL): vorticity.wgsl\n")
+    push_sim_uniforms_wgsl(mut out)
+    push_grid_wgsl(mut out)
+    out.push("""
+        @group(0) @binding(0) var<uniform> params: SimUniforms;
+        @group(0) @binding(1) var<storage, read> cell_type: array<u32>;
+        @group(0) @binding(2) var<storage, read> moments: array<vec4<f32>>;
+        @group(0) @binding(3) var fields: texture_storage_3d<rgba16float, write>;
+        @group(0) @binding(4) var<storage, read> address: array<vec2<u32>>;
+        @group(0) @binding(5) var<storage, read> grid: Grid;
+        @group(0) @binding(6) var detail: texture_storage_3d<rgba16float, write>;
+        """)
+    out.push("\n")
+    push_site_wgsl(mut out)
+    push_tile_wgsl(mut out)
+    out.push("""
+        fn curl(dx: vec3<f32>, dy: vec3<f32>, dz: vec3<f32>) -> f32 {
+          if ((params.field & 7u) == 3u) {
+            // Q criterion: rotation left over after shear, which walls are full of, is taken out.
+            // Scaled to equal the curl in air that turns like a solid body.
+            let q = dx.x * dx.x + dy.y * dy.y + dz.z * dz.z + 2.0 * (dy.x * dx.y + dz.x * dx.z + dz.y * dy.z);
+            return sqrt(max(0.0, -2.0 * q));
+          }
+          return length(vec3<f32>(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x));
+        }
+
+        fn quantities(v: vec4<f32>, omega: f32) -> vec4<f32> {
+          if ((params.field & 7u) == 4u) {
+            // Deflection: speed across the flow axis and its share along the up axis, from field >> 3.
+            return vec4<f32>(length(v.xyz), length(v.xy), v[params.field >> 3u], 1.0);
+          }
+          return vec4<f32>(length(v.xyz), omega, (v.w - 1.0) / 3.0, 1.0);
+        }
+
+        fn base_curl(p: vec3<u32>, i: u32) -> f32 {
+          if (any(p == vec3<u32>(0u)) || any(p + 1u >= size())) { return 0.0; }
+          let y = params.nx;
+          let z = y * params.ny;
+          return 0.5 * curl(moments[i+1u].xyz - moments[i-1u].xyz,
+                            moments[i+y].xyz - moments[i-y].xyz,
+                            moments[i+z].xyz - moments[i-z].xyz);
+        }
+
+        @compute @workgroup_size(4, 4, 4)
+        fn main(@builtin(global_invocation_id) p: vec3<u32>) {
+          if (any(p >= size())) { return; }
+          let i = at(p);
+          if ((cell_type[i] & 7u) == 1u) { textureStore(fields, p, vec4<f32>(0.0)); return; }
+          textureStore(fields, p, quantities(moments[i], base_curl(p, i)));
+        }
+
+        fn velocity(i: u32) -> vec3<f32> {
+          if (i == WALL) { return vec3<f32>(0.0); }
+          return moments[i].xyz;
+        }
+
+        fn detail_curl(p: vec3<i32>, i: u32) -> f32 {
+          let c = vec3<u32>(p) / 2u;
+          if (i < cell_count()) { return base_curl(c, i); }
+          let x = vec3<i32>(1,0,0);
+          let y = vec3<i32>(0,1,0);
+          let z = vec3<i32>(0,0,1);
+          let a = vec3<u32>(site(p+x), site(p+y), site(p+z));
+          let b = vec3<u32>(site(p-x), site(p-y), site(p-z));
+          // Keep the entire stencil on one level. A coarse neighbour is off-centre.
+          if (any(min(a, b) < vec3<u32>(cell_count()))) { return base_curl(c, at(c)); }
+          // Two fine spacings span a single coarse cell.
+          return curl(velocity(a.x) - velocity(b.x), velocity(a.y) - velocity(b.y), velocity(a.z) - velocity(b.z));
+        }
+
+        // One texel of neighbours on each side keeps trilinear filtering inside each tile.
+        @compute @workgroup_size(64)
+        fn detail_fields(@builtin(global_invocation_id) gid: vec3<u32>) {
+          if (gid.x >= 1000u) { return; }
+          let owner = grid.owners[gid.y] & 0x7fffffffu;
+          if (owner == 0u) { return; }
+          let local = coords(gid.x, vec3<u32>(10u));
+          let p = vec3<i32>(coords(owner - 1u, block_dims(size())) * 8u + local) - 1;
+          let dest = tile(gid.y) + local;
+          let i = site(p);
+          if (i == WALL) { textureStore(detail, dest, vec4<f32>(0.0)); return; }
+          textureStore(detail, dest, quantities(moments[i], detail_curl(p, i)));
+        }
+        """)
+    out.push("\n")
+    out
+}
+
+priv fn push_velocity_sampling_wgsl(mut out: str) {
+    push_site_wgsl(mut out)
+    out.push("""
+        fn sample_vel(p: vec3<f32>) -> vec3<f32> {
+          let pos = p / params.h;
+          let c = vec3<u32>(clamp(pos, vec3<f32>(0.0), vec3<f32>(size()) - 0.001));
+          let refined = params.capacity != 0u && address[at(c)].x != at(c);
+          let scale = select(1.0, 2.0, refined);
+          let g = clamp(pos * scale - 0.5, vec3<f32>(0.0), vec3<f32>(size()) * scale - 1.001);
+          let t = fract(g);
+          var v = vec3<f32>(0.0);
+          for (var k = 0u; k < 8u; k++) {
+            let offset = child(k);
+            let point = vec3<i32>(g) + offset;
+            var i = at(vec3<u32>(point));
+            if (refined) {
+              i = site(point);
+              if (i == WALL) { continue; }
+            }
+            let w = select(1.0 - t, t, offset == vec3<i32>(1));
+            v += (w.x * w.y * w.z) * moments[i].xyz;
+          }
+          return v;
+        }
+
+        fn in_fluid(p: vec3<f32>) -> bool {
+          if (any(p <= vec3<f32>(0.0)) || any(p >= vec3<f32>(params.lx, params.ly, params.lz))) { return false; }
+          if (params.capacity != 0u) { return site(vec3<i32>(p * (2.0 / params.h))) != WALL; }
+          return (cell_type[at(min(vec3<u32>(p / params.h), size() - 1u))] & 7u) != 1u;
+        }
+        """)
+    out.push("\n")
+}
+
+/// Emits `particle_step.wgsl`: GPU compute advection of 3D streamline trails
+/// seeded from detected inlet cells and advected with trilinear velocity interpolation.
+pub fn emit_particle_step_wgsl() -> str {
+    let out: str = ""
+    out.push("// Generated by flow_sim (Blood IR -> WGSL): particle_step.wgsl\n")
+    push_sim_uniforms_wgsl(mut out)
+    out.push("""
+        @group(0) @binding(0) var<uniform> params: SimUniforms;
+        @group(0) @binding(1) var<storage, read> cell_type: array<u32>;
+        @group(0) @binding(2) var<storage, read> moments: array<vec4<f32>>;
+        @group(0) @binding(3) var<storage, read> address: array<vec2<u32>>;
+        @group(0) @binding(4) var<storage, read> inlet_cells: array<u32>;
+        @group(0) @binding(5) var<storage, read_write> trails: array<vec4<f32>>;
+        struct Carry { nx: u32, ny: u32, nz: u32, h: f32, dx: f32, dy: f32, dz: f32 };
+        @group(0) @binding(6) var<uniform> old: Carry;
+        @group(0) @binding(7) var<storage, read> old_trails: array<vec4<f32>>;
+
+        @compute @workgroup_size(64)
+        fn carry_trails(@builtin(global_invocation_id) id: vec3<u32>) {
+          if (id.x >= arrayLength(&trails)) { return; }
+          let p = old_trails[id.x];
+          trails[id.x] = vec4<f32>(p.xyz - vec3<f32>(old.dx, old.dy, old.dz), p.w);
+        }
+        """)
+    out.push("\n")
+    push_velocity_sampling_wgsl(mut out)
+    out.push("fn hash_u32(n_in: u32) -> u32 {\n")
+    out.push("  var n = n_in;\n")
+    out.push("  n = (n ^ 61u) ^ (n >> 16u);\n  n = n + (n << 3u);\n")
+    out.push("  n = n ^ (n >> 4u);\n  n = n * 0x27d4eb2du;\n  n = n ^ (n >> 15u);\n")
+    out.push("  return n;\n}\n\n")
+    out.push("fn rand01(seed: u32) -> f32 {\n  return f32(hash_u32(seed) & 0x00ffffffu) / f32(0x01000000u);\n}\n\n")
+    out.push("""
+        // Share of the trails to show here, from how fast speed and pressure change across a cell.
+        // Scaled to a 96-cell grid so that a finer grid keeps the same picture.
+        fn density(p: vec3<f32>) -> f32 {
+          let c = min(vec3<u32>(p / params.h), size() - 1u);
+          let i = at(c);
+          let m = moments[i];
+          let fast = max(params.u_inlet, params.wind);
+          let shown = params.field & 7u;
+          // Deflection gathers the trails where air is pushed off its path.
+          if (shown == 4u) { return 0.05 + 0.95 * smoothstep(0.04, 0.3, length(m.xy) / fast); }
+          var change = 0.0;
+          for (var q = 0u; q < 6u; q++) {
+            var n = vec3<i32>(c);
+            n[q / 2u] += 1 - 2 * i32(q & 1u);
+            if (any(vec3<u32>(n) >= size())) { continue; }
+            let k = at(vec3<u32>(n));
+            // The jump to a solid cell is the wall itself, not the flow.
+            if ((cell_type[k] & 7u) != 0u) { continue; }
+            let d = moments[k] - m;
+            change = max(change, length(d.xyz) / fast + abs(d.w) / (fast * fast));
+          }
+          let cells = f32(max(params.nx, max(params.ny, params.nz)));
+          var share = smoothstep(0.03, 0.4, change * cells / 96.0);
+          // Pressure also shows where it has built up, even where it changes gently.
+          if (shown == 2u) { share = max(share, smoothstep(0.05, 0.5, abs(m.w - 1.0) / (1.5 * fast * fast))); }
+          return 0.05 + 0.95 * share;
+        }
+
+        // Even seeds anywhere in the air, odd ones at the inlet and the openings.
+        fn spawn_pos(seed: u32) -> vec3<f32> {
+          if ((seed & 1u) == 0u) {
+            return vec3<f32>(rand01(seed), rand01(seed + 17u), rand01(seed + 29u)) * vec3<f32>(params.lx, params.ly, params.lz);
+          }
+        """)
+    out.push("\n")
+    out.push("  let pick = hash_u32(seed) % params.num_inlet_cells;\n")
+    out.push("  let cidx = inlet_cells[pick];\n")
+    out.push("  let xy = params.nx * params.ny;\n")
+    out.push("  let z = cidx / xy;\n  let rem = cidx % xy;\n  let y = rem / params.nx;\n  let x = rem % params.nx;\n")
+    out.push("  let jx = (rand01(seed + 13u) - 0.5) * params.h * 0.8;\n")
+    out.push("  let jy = (rand01(seed + 29u) - 0.5) * params.h * 0.8;\n")
+    out.push("  let jz = (rand01(seed + 47u) - 0.5) * params.h * 0.8;\n")
+    out.push("  let dir = vec3<f32>(params.inlet_dir_x, params.inlet_dir_y, params.inlet_dir_z);\n")
+    out.push("  let start = (vec3<f32>(f32(x), f32(y), f32(z)) + 0.5) * params.h + vec3<f32>(jx, jy, jz);\n")
+    out.push("  let ahead = start + dir * params.h * 0.75;\n")
+    out.push("  return select(start, ahead, in_fluid(ahead));\n")
+    out.push("}\n\n")
+    out.push("@compute @workgroup_size(64, 1, 1)\n")
+    out.push("fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n")
+    out.push("  let pid = gid.x;\n")
+    out.push("  let tl = params.trail_len;\n")
+    out.push("  let base = pid * tl;\n")
+    out.push("  if (params.num_inlet_cells == 0u || base + tl > arrayLength(&trails)) { return; }\n")
+    out.push("  let seed = pid * 1973u + params.step_idx * 9277u + 1u;\n")
+    out.push("  let cur = trails[base];\n")
+    // Each trail has a fixed rank and fades out where the flow is too calm for it. w is its brightness.
+    out.push("  let rank = rand01(pid + 7u);\n")
+    out.push("  let bright = mix(cur.w, f32(rank < density(cur.xyz)), 0.04);\n")
+    out.push("  if (cur.w > 0.0 && bright > 0.02 && (params.step_idx + pid) % 4096u != 0u) {\n")
+    out.push("    let dt = params.particle_dt * params.h;\n")
+    out.push("    let mid = cur.xyz + sample_vel(cur.xyz) * (dt * 0.5);\n")
+    out.push("    let vel = sample_vel(mid);\n")
+    out.push("    let next_pos = cur.xyz + vel * dt;\n")
+    out.push("    if (in_fluid(mid) && in_fluid(next_pos)) {\n")
+    out.push("      for (var k = tl - 1u; k > 0u; k--) { trails[base + k] = trails[base + k - 1u]; }\n")
+    out.push("      trails[base] = vec4<f32>(next_pos, bright);\n      return;\n    }\n  }\n")
+    out.push("  var born = vec4<f32>(0.0);\n")
+    out.push("  for (var k = 0u; k < 8u; k++) {\n")
+    out.push("    let p = spawn_pos(hash_u32(seed + k * 7919u));\n")
+    out.push("    if (in_fluid(p) && rank < density(p)) { born = vec4<f32>(p, 0.05); break; }\n  }\n")
+    out.push("  for (var k = 0u; k < tl; k++) { trails[base + k] = born; }\n")
+    out.push("}\n")
+    out
+}
+
+priv fn push_render_uniforms_wgsl(mut out: str) {
+    out.push("struct RenderUniforms {\n")
+    out.push("  view_proj: mat4x4<f32>,\n")
+    out.push("  inv_view_proj: mat4x4<f32>,\n")
+    out.push("  cam_pos: vec4<f32>,\n")
+    out.push("  domain_size: vec4<f32>,\n")
+    out.push("  grid_dims: vec4<u32>,\n")
+    out.push("  flags: vec4<u32>,\n")
+    out.push("  params0: vec4<f32>,\n")
+    out.push("  params1: vec4<f32>,\n")
+    out.push("};\n\n")
+    out.push("fn turbo_colormap(t_in: f32) -> vec3<f32> {\n")
+    out.push("  let t = clamp(t_in, 0.0, 1.0);\n")
+    out.push("  let r = clamp(0.13572 + t * (4.61539 + t * (-42.6603 + t * (132.131 + t * (-152.942 + t * 59.286)))), 0.0, 1.0);\n")
+    out.push("  let g = clamp(0.09140 + t * (2.19419 + t * (4.84297 + t * (-14.1850 + t * (4.27730 + t * 2.82957)))), 0.0, 1.0);\n")
+    out.push("  let b = clamp(0.10667 + t * (12.6419 + t * (-60.5820 + t * (110.363 + t * (-89.9031 + t * 27.3482)))), 0.0, 1.0);\n")
+    out.push("  return vec3<f32>(r, g, b);\n}\n\n")
+}
+
+/// Reads the displayed field at a point and colors it. Needs `ru`, `fields`,
+/// `linear_filter`, `grid` and `detail` bindings and the grid and tile helpers.
+priv fn push_field_color_wgsl(mut out: str) {
+    out.push("""
+        fn sample_fields(p: vec3<f32>) -> vec4<f32> {
+          if (grid.capacity != 0u) {
+            let c = clamp(p / ru.params1.x, vec3<f32>(0.0), vec3<f32>(ru.grid_dims.xyz) - 0.001);
+            let b = vec3<u32>(c) / 4u;
+            let slot = grid.blocks[flat(b, block_dims(ru.grid_dims.xyz))].slot;
+            if (slot != 0u) {
+              let texel = vec3<f32>(tile(slot - 1u)) + 1.0 + 2.0 * (c - vec3<f32>(b * 4u));
+              return textureSampleLevel(detail, linear_filter, texel / vec3<f32>(textureDimensions(detail)), 0.0);
+            }
+          }
+          return textureSampleLevel(fields, linear_filter, p / ru.domain_size.xyz, 0.0);
+        }
+
+        fn read_scalar(f: vec4<f32>, mode: u32) -> f32 {
+          // Solid texels are zero. Remove their weight from interpolated pressure and curl.
+          let range = ru.cam_pos.w * max(f.w, 0.5);
+          // Root scales keep a weak wake visible next to the strong values at the part.
+          if (mode == 2u) { return 0.5 + 0.5 * sign(f.z) * sqrt(abs(f.z) / range); }
+          if (mode != 0u) { return sqrt(f.y / range); }
+          return f.x / ru.cam_pos.w;
+        }
+
+        fn field_color(value: f32, mode: u32) -> vec3<f32> {
+          let t = clamp(value, 0.0, 1.0);
+          if (mode == 1u || mode == 3u) {
+            let v = t * 3.0;
+            let blue = vec3<f32>(38, 122, 240);
+            let teal = vec3<f32>(18, 210, 196);
+            if (v < 1.0) { return mix(vec3<f32>(18, 32, 70), blue, v) / 255.0; }
+            if (v < 2.0) { return mix(blue, teal, v - 1.0) / 255.0; }
+            return mix(teal, vec3<f32>(255, 235, 115), v - 2.0) / 255.0;
+          }
+          if (mode == 2u) {
+            let d = abs(t * 2.0 - 1.0);
+            let mid = select(vec3<f32>(47, 189, 255), vec3<f32>(255, 174, 70), t > 0.5);
+            let end = select(vec3<f32>(32, 83, 255), vec3<f32>(240, 54, 35), t > 0.5);
+            if (d < 0.25) { return mix(vec3<f32>(226, 234, 242), mid, d * 4.0) / 255.0; }
+            return mix(mid, end, (d - 0.25) / 0.75) / 255.0;
+          }
+          return turbo_colormap(t);
+        }
+
+        fn paint(f: vec4<f32>, mode: u32) -> vec3<f32> {
+          let value = read_scalar(f, mode);
+          if (mode != 4u) { return field_color(value, mode); }
+          // The hue tells where the air is pushed: up, sideways or down.
+          let up = clamp(f.z / max(f.y, 0.000001), -1.0, 1.0);
+          let side = vec3<f32>(70, 215, 150);
+          let hue = mix(side, select(vec3<f32>(96, 110, 255), vec3<f32>(255, 140, 50), up > 0.0), abs(up)) / 255.0;
+          // The root scale would blow up ripples of a percent or two of the wind, so start above them.
+          return mix(vec3<f32>(0.05, 0.08, 0.14), hue, clamp((value - 0.2) * 1.6, 0.0, 1.0));
+        }
+        """)
+    out.push("\n")
+}
+
+/// Emits `volume_render.wgsl`: full 3D raymarched volumetric flow field
+/// (speed / vorticity / pressure-density) + translucent wake isosurface.
+/// flags: x=volume (0=off, 1=on, 2=section), y=show_iso, z=field, w=trail_len
+/// In section mode y/w give the columns/rows of the in-plane arrow grid.
+/// params0: x=u_inlet, y=iso_threshold, z=vol_opacity, w=mesh_opacity
+/// params1: x=h, y=vector_scale, z=iso_opacity, w=wireframe
+pub fn emit_volume_render_wgsl() -> str {
+    let out: str = ""
+    out.push("// Generated by flow_sim (Blood IR -> WGSL): volume_render.wgsl\n")
+    push_render_uniforms_wgsl(mut out)
+    out.push("@group(0) @binding(0) var<uniform> ru: RenderUniforms;\n")
+    out.push("@group(0) @binding(1) var fields: texture_3d<f32>;\n")
+    out.push("@group(0) @binding(2) var linear_filter: sampler;\n\n")
+    push_grid_wgsl(mut out)
+    push_tile_wgsl(mut out)
+    push_field_color_wgsl(mut out)
+    out.push("""
+        @group(0) @binding(3) var<storage, read> grid: Grid;
+        @group(0) @binding(4) var detail: texture_3d<f32>;
+        @group(0) @binding(5) var<storage, read_write> point: vec4<f32>;
+
+        fn on_plane(ndc: vec2<f32>) -> vec3<f32> {
+          return (ru.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0)).xyz;
+        }
+
+        @compute @workgroup_size(1)
+        fn sample_point() {
+          let p = on_plane(ru.cam_pos.xy);
+          if (any(p < vec3<f32>(0.0)) || any(p > ru.domain_size.xyz)) {
+            point = vec4<f32>(-1.0);
+            return;
+          }
+          let f = sample_fields(p);
+          point = vec4<f32>(f.x, f.yz / max(f.w, 0.5), f.w);
+        }
+        """)
+    out.push("\n")
+    out.push("struct VsOut {\n  @builtin(position) pos: vec4<f32>,\n  @location(0) ndc: vec2<f32>,\n};\n\n")
+    out.push("@vertex\nfn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {\n")
+    out.push("  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n")
+    out.push("  var out: VsOut;\n  out.pos = vec4<f32>(p[vid], 0.0, 1.0);\n  out.ndc = p[vid];\n  return out;\n}\n\n")
+    out.push("fn intersect_box(ro: vec3<f32>, rd: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {\n")
+    out.push("  let inv = 1.0 / rd;\n")
+    out.push("  let t0 = (vec3<f32>(0.0) - ro) * inv;\n")
+    out.push("  let t1 = (bmax - ro) * inv;\n")
+    out.push("  let tmin = min(t0, t1);\n  let tmax = max(t0, t1);\n")
+    out.push("  return vec2<f32>(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));\n}\n\n")
+    out.push("""
+        fn section_color(ndc: vec2<f32>) -> vec4<f32> {
+          let p = on_plane(ndc);
+          let margin = min(p, ru.domain_size.xyz - p);
+          let dx = dpdx(p);
+          let dy = dpdy(p);
+          if (any(margin < vec3<f32>(0.0))) { discard; }
+          if (any(margin < abs(dx) + abs(dy))) { return vec4<f32>(0.44, 0.57, 0.7, 1.0); }
+          let f = sample_fields(p);
+          if (f.w < 0.5) {
+            let edge = max(max(sample_fields(p+dx).w, sample_fields(p-dx).w),
+                           max(sample_fields(p+dy).w, sample_fields(p-dy).w));
+            let solid = select(vec3<f32>(0.14, 0.18, 0.24), vec3<f32>(0.84, 0.91, 1.0), edge >= 0.5);
+            return vec4<f32>(solid, 1.0);
+          }
+          return vec4<f32>(paint(f, ru.flags.z), 1.0);
+        }
+        """)
+    out.push("\n")
+    out.push("fn sample_scalar(p: vec3<f32>, mode: u32) -> f32 {\n")
+    out.push("  return read_scalar(sample_fields(p), mode);\n")
+    out.push("}\n\n")
+    out.push("@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n")
+    out.push("  if (ru.flags.x == 2u) { return section_color(in.ndc); }\n")
+    out.push("  let show_vol = ru.flags.x != 0u;\n")
+    out.push("  let show_iso = ru.flags.y != 0u;\n")
+    out.push("  if (!show_vol && !show_iso) { discard; }\n")
+    out.push("  let far_h = ru.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);\n")
+    out.push("  let ro = ru.cam_pos.xyz;\n")
+    out.push("  let rd = normalize(far_h.xyz / far_h.w - ro);\n")
+    out.push("  let hit = intersect_box(ro, rd, ru.domain_size.xyz);\n")
+    out.push("  let t_start = max(hit.x, 0.0);\n  let t_end = hit.y;\n")
+    out.push("  if (t_end <= t_start) { discard; }\n")
+    out.push("  let eps = ru.params1.x * select(1.0, 0.5, grid.count > 0u);\n")
+    out.push("  let steps = clamp(i32(ceil(1.4 * (t_end - t_start) / eps)), 12, 240);\n")
+    out.push("  let dt = (t_end - t_start) / f32(steps);\n")
+    out.push("  let field_mode = ru.flags.z;\n")
+    out.push("  let iso_thresh = ru.params0.y;\n")
+    out.push("  let vol_gain = ru.params0.z;\n")
+    out.push("  let iso_alpha = ru.params1.z;\n")
+    out.push("  var acc = vec3<f32>(0.0);\n  var alpha = 0.0;\n")
+    out.push("  var prev_val = 0.0;\n  var prev_fluid = false;\n  var iso_hit = false;\n")
+    out.push("  for (var i = 0; i < steps; i = i + 1) {\n")
+    out.push("    if (alpha > 0.96) { break; }\n")
+    out.push("    let t = t_start + (f32(i) + 0.5) * dt;\n")
+    out.push("    let p = ro + rd * t;\n")
+    out.push("    let f = sample_fields(p);\n")
+    out.push("    if (f.w < 0.5) { prev_fluid = false; continue; }\n")
+    out.push("    let val = read_scalar(f, field_mode);\n")
+    out.push("    if (show_iso && !iso_hit && prev_fluid && ((prev_val < iso_thresh) != (val < iso_thresh))) {\n")
+    out.push("      let s = p - rd * dt * ((val - iso_thresh) / (val - prev_val));\n")
+    out.push("      let gx = sample_scalar(s + vec3<f32>(eps, 0.0, 0.0), field_mode) - sample_scalar(s - vec3<f32>(eps, 0.0, 0.0), field_mode);\n")
+    out.push("      let gy = sample_scalar(s + vec3<f32>(0.0, eps, 0.0), field_mode) - sample_scalar(s - vec3<f32>(0.0, eps, 0.0), field_mode);\n")
+    out.push("      let gz = sample_scalar(s + vec3<f32>(0.0, 0.0, eps), field_mode) - sample_scalar(s - vec3<f32>(0.0, 0.0, eps), field_mode);\n")
+    out.push("      let normal = normalize(vec3<f32>(gx, gy, gz) + vec3<f32>(0.0001));\n")
+    out.push("      let nrm = faceForward(normal, rd, normal);\n")
+    out.push("      let ldir = normalize(vec3<f32>(-0.6, 0.8, -0.5));\n")
+    out.push("      let diff = 0.3 + 0.7 * max(dot(nrm, ldir), 0.0);\n")
+    out.push("      let rim = pow(1.0 - max(abs(dot(nrm, -rd)), 0.0), 2.5);\n")
+    out.push("      let paint = select(paint(sample_fields(s), field_mode), vec3<f32>(0.72, 0.86, 1.0), field_mode == 3u);\n      let ic = paint * (diff + rim * 0.65);\n")
+    out.push("      let a_iso = iso_alpha * (1.0 - alpha);\n")
+    out.push("      acc = acc + ic * a_iso;\n      alpha = alpha + a_iso;\n      iso_hit = true;\n")
+    out.push("    }\n")
+    out.push("    if (show_vol) {\n")
+    out.push("      let v_norm = clamp(val, 0.0, 1.0);\n")
+    out.push("      let c = paint(f, field_mode);\n")
+    out.push("      var intensity = v_norm;\n")
+    out.push("      if (field_mode == 2u) { intensity = 3.0 * pow(abs(2.0 * v_norm - 1.0), 1.5); }\n")
+    out.push("      if (field_mode == 3u) { intensity = 2.0 * v_norm; }\n")
+    out.push("      if (field_mode == 4u) { intensity = 4.0 * pow(max(v_norm - 0.2, 0.0), 1.2); }\n")
+    out.push("      if (field_mode == 0u && ru.grid_dims.w == 0u) { intensity = 0.09 + abs(v_norm - ru.params0.x / ru.domain_size.w) * 2.8; }\n")
+    out.push("      let dens = intensity * vol_gain * (dt / length(ru.domain_size.xyz)) * 9.0;\n")
+    out.push("      let a_s = clamp(dens, 0.0, 0.45) * (1.0 - alpha);\n")
+    out.push("      acc = acc + c * a_s;\n      alpha = alpha + a_s;\n")
+    out.push("    }\n")
+    out.push("    prev_val = val; prev_fluid = true;\n")
+    out.push("  }\n")
+    out.push("  if (alpha < 0.005) { discard; }\n")
+    out.push("  return vec4<f32>(acc, alpha);\n")
+    out.push("}\n")
+    out
+}
+
+/// Emits `mesh_render.wgsl`: lit 3D STL surface with adjustable opacity.
+pub fn emit_mesh_render_wgsl() -> str {
+    let out: str = ""
+    out.push("// Generated by flow_sim (Blood IR -> WGSL): mesh_render.wgsl\n")
+    push_render_uniforms_wgsl(mut out)
+    out.push("@group(0) @binding(0) var<uniform> ru: RenderUniforms;\n\n")
+    out.push("struct VsIn {\n  @location(0) pos: vec3<f32>,\n  @location(1) nrm: vec3<f32>,\n};\n")
+    out.push("struct VsOut {\n  @builtin(position) clip: vec4<f32>,\n  @location(0) world_pos: vec3<f32>,\n  @location(1) world_nrm: vec3<f32>,\n  @location(2) bary: vec3<f32>,\n};\n\n")
+    out.push("@vertex\nfn vs_main(in: VsIn, @builtin(vertex_index) vid: u32) -> VsOut {\n")
+    out.push("  var out: VsOut;\n")
+    out.push("  out.clip = ru.view_proj * vec4<f32>(in.pos, 1.0);\n")
+    out.push("  out.world_pos = in.pos;\n  out.world_nrm = in.nrm;\n")
+    out.push("  out.bary = vec3<f32>(0.0); out.bary[vid % 3u] = 1.0;\n")
+    out.push("  return out;\n}\n\n")
+    out.push("@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n")
+    out.push("  if (ru.params1.w > 0.0) {\n")
+    out.push("    let edges = smoothstep(vec3<f32>(0.0), fwidth(in.bary) * 1.2, in.bary);\n")
+    out.push("    return vec4<f32>(0.75, 0.86, 1.0, (1.0 - min(min(edges.x, edges.y), edges.z)) * 0.65);\n  }\n")
+    out.push("  let n = normalize(in.world_nrm);\n")
+    out.push("  let v = normalize(ru.cam_pos.xyz - in.world_pos);\n")
+    out.push("  let nn = select(-n, n, dot(n, v) >= 0.0);\n")
+    out.push("  let l1 = normalize(vec3<f32>(-0.5, 0.82, -0.45));\n")
+    out.push("  let l2 = normalize(vec3<f32>(0.25, 0.15, 0.65));\n")
+    out.push("  let d1 = max(dot(nn, l1), 0.0);\n")
+    out.push("  let d2 = max(dot(nn, l2), 0.0) * 0.35;\n")
+    out.push("  let h = normalize(l1 + v);\n")
+    out.push("  let spec = pow(max(dot(nn, h), 0.0), 32.0) * 0.45;\n")
+    out.push("  let rim = pow(1.0 - max(dot(nn, v), 0.0), 3.0) * 0.35;\n")
+    out.push("  let base = vec3<f32>(0.58, 0.64, 0.72);\n")
+    out.push("  let col = base * (0.24 + 0.72 * d1 + d2) + vec3<f32>(0.9, 0.95, 1.0) * (spec + rim);\n")
+    out.push("  return vec4<f32>(col, ru.params0.w);\n")
+    out.push("}\n")
+    out
+}
+
+/// Emits `particle_render.wgsl`: renders animated 3D streamline trails as fading colored line segments.
+pub fn emit_particle_render_wgsl() -> str {
+    let out: str = ""
+    out.push("// Generated by flow_sim (Blood IR -> WGSL): particle_render.wgsl\n")
+    push_render_uniforms_wgsl(mut out)
+    out.push("@group(0) @binding(0) var<uniform> ru: RenderUniforms;\n")
+    out.push("@group(0) @binding(1) var<storage, read> trails: array<vec4<f32>>;\n")
+    out.push("@group(0) @binding(2) var fields: texture_3d<f32>;\n@group(0) @binding(3) var linear_filter: sampler;\n")
+    out.push("@group(0) @binding(4) var<storage, read> grid: Grid;\n@group(0) @binding(5) var detail: texture_3d<f32>;\n\n")
+    push_grid_wgsl(mut out)
+    push_tile_wgsl(mut out)
+    push_field_color_wgsl(mut out)
+    out.push("struct VsOut {\n  @builtin(position) clip: vec4<f32>,\n  @location(0) col: vec4<f32>,\n};\n\n")
+    out.push("@vertex\nfn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {\n")
+    out.push("  let tl = ru.flags.w;\n")
+    out.push("  let seg = vid / 2u;\n  let end_i = vid % 2u;\n")
+    out.push("  let k = min(seg + end_i, tl - 1u);\n")
+    out.push("  let sample = trails[iid * tl + k];\n")
+    out.push("  let age = 1.0 - f32(k) / f32(max(tl - 1u, 1u));\n")
+    out.push("  let mode = ru.flags.z;\n  let here = sample_fields(sample.xyz);\n  let value = read_scalar(here, mode);\n  let ink = paint(here, mode);\n")
+    // Over pressure and vortices, let the trails stand out where there is something to see.
+    out.push("  var strength = 1.0;\n")
+    out.push("  if (mode == 2u) { strength = 0.2 + 2.8 * abs(value - 0.5); }\n")
+    out.push("  if (mode == 3u || mode == 4u) { strength = 0.1 + 1.5 * value; }\n")
+    out.push("  var out: VsOut;\n")
+    out.push("  out.clip = ru.view_proj * vec4<f32>(sample.xyz, 1.0);\n")
+    out.push("  out.col = vec4<f32>(ink, age * age * 0.9 * min(strength, 1.0) * trails[iid * tl].w);\n")
+    // Still air leaves no trail. Mark it with a dot so that the volume stays visible.
+    out.push("  if (distance(trails[iid * tl].xyz, trails[iid * tl + tl - 1u].xyz) < 0.5 * ru.params1.x) {\n")
+    out.push("    out.col = vec4<f32>(0.5, 0.62, 0.76, select(0.0, 0.8 * trails[iid * tl].w, seg == 0u));\n")
+    out.push("    out.clip.x += 0.004 * f32(end_i) * out.clip.w;\n  }\n")
+    out.push("  return out;\n}\n\n")
+    out.push("@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n  return in.col;\n}\n")
+    out
+}
+
+/// Emits `vector_render.wgsl`: instanced 3D velocity vector arrows across subsampled fluid cells.
+pub fn emit_vector_render_wgsl() -> str {
+    let out: str = ""
+    out.push("// Generated by flow_sim (Blood IR -> WGSL): vector_render.wgsl\n")
+    push_render_uniforms_wgsl(mut out)
+    push_sim_uniforms_wgsl(mut out)
+    out.push("@group(0) @binding(0) var<uniform> ru: RenderUniforms;\n")
+    out.push("@group(0) @binding(1) var<storage, read> cell_type: array<u32>;\n")
+    out.push("@group(0) @binding(2) var<storage, read> moments: array<vec4<f32>>;\n")
+    out.push("@group(0) @binding(3) var<storage, read> vector_cells: array<u32>;\n")
+    out.push("@group(0) @binding(4) var<storage, read> address: array<vec2<u32>>;\n\n")
+    out.push("@group(0) @binding(5) var<uniform> params: SimUniforms;\n")
+    out.push("@group(0) @binding(6) var fields: texture_3d<f32>;\n@group(0) @binding(7) var linear_filter: sampler;\n")
+    out.push("@group(0) @binding(8) var<storage, read> grid: Grid;\n@group(0) @binding(9) var detail: texture_3d<f32>;\n")
+    push_grid_wgsl(mut out)
+    push_tile_wgsl(mut out)
+    push_field_color_wgsl(mut out)
+    push_velocity_sampling_wgsl(mut out)
+    out.push("struct VsOut {\n  @builtin(position) clip: vec4<f32>,\n  @location(0) col: vec4<f32>,\n};\n\n")
+    out.push("@vertex\nfn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {\n")
+    out.push("""
+          var out: VsOut;
+          out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+          let section = ru.flags.x == 2u;
+          var origin: vec3<f32>;
+          var vel: vec3<f32>;
+          var facing: vec3<f32>;
+          var scale = ru.params1.x * ru.params1.y;
+          if (section) {
+            let count = vec2<f32>(ru.flags.yw);
+            let ij = vec2<f32>(f32(iid % ru.flags.y), f32(iid / ru.flags.y));
+            let ndc = 2.0 * (ij + 0.5) / count - 1.0;
+            origin = (ru.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0)).xyz;
+            if (any(origin < vec3<f32>(0.0)) || any(origin > ru.domain_size.xyz)) { return out; }
+            let eps = vec3<f32>(params.h * 0.001);
+            let p = clamp(origin, eps, ru.domain_size.xyz - eps);
+            if (!in_fluid(p)) { return out; }
+            facing = ru.inv_view_proj[2].xyz;
+            let v = sample_vel(p);
+            vel = v - facing * dot(v, facing);
+            scale = length(ru.inv_view_proj[0].xyz) / count.x;
+          } else {
+            let cidx = vector_cells[iid];
+            if ((cell_type[cidx] & 7u) == 1u) { return out; }
+            let x = cidx % params.nx;
+            let y = (cidx / params.nx) % params.ny;
+            let z = cidx / (params.nx * params.ny);
+            origin = vec3<f32>(f32(x), f32(y), f32(z)) + 0.5;
+            var sample_id = cidx;
+            let wet = (cell_type[cidx] >> 3u) & 255u;
+            if (wet != 0u && address[cidx].x != cidx) {
+              let k = firstTrailingBit(wet);
+              origin += 0.5 * vec3<f32>(child(k)) - 0.25;
+              sample_id = address[cidx].x + k;
+            }
+            origin *= ru.params1.x;
+            vel = moments[sample_id].xyz;
+            facing = normalize(ru.cam_pos.xyz - origin);
+          }
+          let spd = length(vel);
+          if (spd < 0.0005) { return out; }
+          let dir = vel / spd;
+          let across = cross(dir, facing);
+          let side = across / max(length(across), 0.001);
+          let len = clamp(spd / max(ru.params0.x, 0.01), 0.15, select(2.2, 1.65, section)) * scale;
+          if (section) { origin -= dir * len * 0.5; }
+        """)
+    out.push("\n")
+    out.push("  let tip = origin + dir * len;\n")
+    out.push("  let wing_l = tip - dir * (len * 0.32) + side * (len * 0.18);\n")
+    out.push("  let wing_r = tip - dir * (len * 0.32) - side * (len * 0.18);\n")
+    out.push("  var pt = origin;\n")
+    out.push("  if (vid == 1u || vid == 2u || vid == 4u) { pt = tip; }\n")
+    out.push("  else if (vid == 3u) { pt = wing_l; }\n")
+    out.push("  else if (vid == 5u) { pt = wing_r; }\n")
+    out.push("  let mode = ru.flags.z;\n")
+    out.push("  out.clip = ru.view_proj * vec4<f32>(pt, 1.0);\n")
+    out.push("  var ink = select(paint(sample_fields(origin), mode), vec3<f32>(0.96, 0.98, 1.0), section);\n")
+    out.push("  if (section) {\n")
+    out.push("    out.clip.z = 0.0;\n")
+    out.push("    if (ru.flags.z == 2u) { ink = vec3<f32>(0.05, 0.09, 0.18); }\n")
+    out.push("  }\n")
+    out.push("  out.col = vec4<f32>(ink, 0.85);\n")
+    out.push("  return out;\n}\n\n")
+    out.push("@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n  return in.col;\n}\n")
+    out
+}
+
+/// Emits `line_render.wgsl`: renders bounding-box wireframe and opening port rings.
+pub fn emit_line_render_wgsl() -> str {
+    let out: str = ""
+    out.push("// Generated by flow_sim (Blood IR -> WGSL): line_render.wgsl\n")
+    push_render_uniforms_wgsl(mut out)
+    push_grid_wgsl(mut out)
+    out.push("""
+        @group(0) @binding(0) var<uniform> ru: RenderUniforms;
+        @group(0) @binding(1) var<storage, read> grid: Grid;
+
+        struct VsOut {
+          @builtin(position) clip: vec4<f32>,
+          @location(0) col: vec4<f32>,
+        }
+
+        @vertex
+        fn vs_main(@location(0) pos: vec3<f32>, @location(1) col: vec3<f32>,
+                   @builtin(instance_index) instance: u32) -> VsOut {
+          var out: VsOut;
+          var p = pos;
+          out.col = vec4<f32>(col, 0.88);
+          if (instance != 0u) {
+            let owner = grid.owners[instance - 1u] & 0x7fffffffu;
+            if (owner == 0u) { out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0); return out; }
+            let b = coords(owner - 1u, block_dims(ru.grid_dims.xyz));
+            let corner = pos / ru.domain_size.xyz;
+            p = min((vec3<f32>(b) + corner) * (4.0 * ru.params1.x), ru.domain_size.xyz);
+            out.col = vec4<f32>(0.36, 0.86, 0.98, 0.17);
+          }
+          out.clip = ru.view_proj * vec4<f32>(p, 1.0);
+          return out;
+        }
+
+        @fragment
+        fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+          return in.col;
+        }
+        """)
+    out.push("\n")
+    out
+}

@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>3D flow simulator</title>
+  <style>
+    :root { color-scheme: dark; --bg: #0a1018; --panel: #121b26; --line: #273443; --muted: #9bacbf; --accent: #61dfcb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 14px/1.45 system-ui, sans-serif; color: #eaf1fa; background: var(--bg); accent-color: var(--accent); }
+    header, .row, button, .upload, .pair, .key { display: flex; align-items: center; gap: 10px; }
+    header { height: 62px; padding: 0 22px; background: #101822; border-bottom: 1px solid var(--line); }
+    h1 { font-size: 17px; font-weight: 620; letter-spacing: -.4px; margin: 0 auto 0 0; white-space: nowrap; }
+    h2 { font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: 1.5px; margin: 0; }
+    svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .logo { width: 32px; height: 30px; color: var(--accent); stroke-width: 2.2; }
+    button, select, input, .upload { font: inherit; color: inherit; cursor: pointer; min-width: 0; margin: 0; }
+    button, select, input[type=number], .upload { border: 1px solid #334456; background: #1a2634; padding: 0 10px; height: 34px; border-radius: 6px; font-size: 13px; }
+    button, .upload { justify-content: center; font-weight: 550; white-space: nowrap; gap: 7px; }
+    button:hover, select:hover, .upload:hover { background: #243445; border-color: #506577; }
+    :focus-visible, .upload:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; }
+    :disabled { opacity: .6; cursor: default; }
+    #restart, #fit { width: 36px; flex-shrink: 0; }
+    #toggle { width: 92px; background: var(--accent); color: #092421; border: 0; }
+    #toggle:hover { background: #99f5e2; }
+    #toggle svg { fill: currentColor; stroke: none; }
+    #steps { margin-right: 10px; }
+    .mono, output, input[type=number] { font: 12px/1.4 ui-monospace, Menlo, monospace; font-variant-numeric: tabular-nums; }
+    .muted, .mono { color: var(--muted); }
+    main { display: grid; grid-template-columns: minmax(0, 1fr) 316px; height: calc(100dvh - 62px); }
+    #viewport { position: relative; overflow: hidden; background: radial-gradient(#8eb9e214 .8px, transparent .9px) center / 18px 18px, radial-gradient(ellipse at 50% 46%, #152334, var(--bg) 75%); }
+    canvas { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+    canvas.section { cursor: crosshair; }
+    canvas:active { cursor: grabbing; }
+    #marker { position: absolute; pointer-events: none; transform: translate(-50%, -50%); width: 10px; height: 10px; border-radius: 50%; border: 2px solid white; box-shadow: 0 0 0 1px #0a1018; }
+    #view:focus-visible { outline-offset: -3px; }
+    .overlay { position: absolute; pointer-events: none; left: 24px; right: 24px; gap: 15px; }
+    .top { top: 21px; display: flex; align-items: start; justify-content: space-between; }
+    #name { font-size: 18px; font-weight: 550; overflow-wrap: anywhere; }
+    #dimensions { margin-top: 5px; line-height: 1.65; white-space: pre-line; }
+    #plane { color: var(--accent); margin-top: 4px; }
+    #fit { pointer-events: auto; background-color: #121d2bca; }
+    .bottom { bottom: 20px; display: flex; justify-content: space-between; align-items: end; flex-wrap: wrap; font-size: 12px; }
+    .legend { width: min(226px, 100%); }
+    .legend .row { position: relative; }
+    #mid { position: absolute; left: 50%; transform: translateX(-50%); }
+    .pressure #low::before { content: "≤"; }
+    .pressure #high::before, .vorticity #high::before { content: "≥"; }
+    #reading { white-space: pre; color: #eaf1fa; background: #0a1018db; border-radius: 5px; padding: 6px 9px; }
+    .ramp { height: 6px; margin: 7px 0 5px; border-radius: 2px; background: linear-gradient(90deg, #23171b, #4958dd, #2f9ef5, #27d7c3, #4ef983, #96fa50, #dfdc32, #ffa323, #f45c17, #b82008, #900d00); }
+    .vorticity .ramp { background: linear-gradient(90deg, #122046, #267af0, #12d2c4, #ffeb73); }
+    .deflection .ramp { background: linear-gradient(90deg, #606eff, #46d796, #ff8c32); }
+    .pressure .ramp { background: linear-gradient(90deg, #2053ff, #2fbdff 37.5%, #e2eaf2, #ffae46 62.5%, #f03623); }
+    #status { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); text-align: center; width: max-content; max-width: 90%; padding: 13px 20px; background: #121b26f7; border: 1px solid #405369; border-radius: 8px; }
+    #status:empty, [hidden] { display: none !important; }
+    #status.error { top: 28%; color: #ffd2be; border-color: #91533a; }
+    aside { background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; scrollbar-width: thin; font-size: 13px; }
+    fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+    section { display: grid; gap: 13px; padding: 19px 21px; border-bottom: 1px solid var(--line); }
+    #display section { border-bottom: 0; }
+    #layers { display: contents; }
+    .row { justify-content: space-between; }
+    .pair > *, .wide { flex: 1; min-width: 0; }
+    .pair label { display: grid; gap: 5px; }
+    .row select { width: 54%; }
+    #detected { text-transform: none; letter-spacing: normal; font-size: 12px; font-weight: 400; }
+    .upload { position: relative; overflow: hidden; color: var(--accent); }
+    #stl { position: absolute; inset: 0; opacity: 0; width: 100%; }
+    input[type=number] { width: 84px; text-align: right; cursor: text; }
+    input[type=range] { height: 16px; width: 100%; display: block; }
+    .range { display: grid; gap: 6px; }
+    output { color: var(--accent); }
+    details { color: var(--muted); font-size: 12px; }
+    summary { cursor: pointer; }
+    details .pair { margin-top: 9px; gap: 6px; }
+    details input[type=number] { width: 100%; padding: 0 6px; }
+    #ports select { width: 100%; }
+    #effective { color: #ffbe87; font-size: 12px; }
+    .key { gap: 7px; }
+    .key::before { content: ""; height: 8px; width: 8px; border-radius: 50%; background: var(--accent); }
+    .out::before { background: #ff9a54; }
+    .layer { display: flex; align-items: center; gap: 9px; cursor: pointer; min-height: 21px; }
+    input[type=checkbox] { width: 16px; height: 16px; }
+    .layer + input[type=range] { width: 40%; }
+    .layer + input:disabled { opacity: .26; }
+    @media (max-width: 900px) { .hint { display: none; } }
+    @media (max-height: 820px) { section { padding: 15px 20px; gap: 11px; } }
+    @media (max-width: 720px) {
+      main { display: block; height: auto; }
+      header { height: 54px; padding: 0 12px; gap: 7px; }
+      h1 { font-size: 15px; }
+      #steps { display: none; }
+      #viewport { height: 58dvh; min-height: 360px; }
+      .overlay { left: 15px; right: 15px; }
+      .top { top: 13px; }
+      .bottom { bottom: 12px; }
+      #name { font-size: 15px; }
+      #dimensions, .bottom { font-size: 11px; }
+      .legend { width: min(170px, 44vw); }
+      #reading { font-size: 11px; padding: 4px; }
+      aside { border: 0; border-top: 1px solid var(--line); }
+      section { padding: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <svg class="logo" viewBox="0 0 32 28" aria-hidden="true"><path d="M2 7h6c5 0 6-4 11-4h10M2 14h5c6 0 6-5 12-5h8M2 21h6c5 0 6 4 11 4h10M12 18c4-5 6-3 10-2l6 2"/></svg>
+    <h1>3D flow simulator</h1>
+    <span id="steps" class="mono"></span>
+    <button id="restart" title="Restart simulation" aria-label="Restart simulation" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10a8 8 0 1 1 1.5 7M4 4v6h6"/></svg>
+    </button>
+    <button id="toggle" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path id="playIcon" d="M5 4h5v16H5zM14 4h5v16h-5z"/></svg><span id="playText">Pause</span></button>
+  </header>
+  <main>
+    <div id="viewport">
+      <canvas id="view" tabindex="0" aria-label="3D flow. Drag or use arrow keys to orbit. Hold Shift to pan. Scroll or press plus and minus to zoom.">WebGPU is required for the 3D flow view.</canvas>
+      <span id="marker" hidden></span>
+      <div class="overlay top">
+        <div><div id="name"></div><div id="dimensions" class="mono"></div><div id="plane" class="mono" hidden></div></div>
+        <button id="fit" title="Fit domain to view" aria-label="Fit domain to view">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+      <div class="overlay bottom">
+        <div id="legend" class="legend" hidden>
+          <div id="quantity"></div><div class="ramp"></div>
+          <div class="row mono"><span id="low"></span><span id="mid"></span><span id="high"></span></div>
+        </div>
+        <div class="hint muted" id="hint"></div>
+        <span class="mono" id="reading" hidden></span>
+      </div>
+      <div id="status" role="status">Preparing WebGPU…</div>
+    </div>
+    <aside aria-label="Simulation controls">
+      <fieldset id="setup" disabled>
+        <section>
+          <h2 class="row">Geometry <span id="detected"></span></h2>
+          <div class="row">
+            <select class="wide" id="preset" aria-label="Geometry">
+              <option value="0">Sphere</option><option value="1">Venturi pipe</option><option value="2">Cylinder</option><option id="custom" value="file" hidden disabled>STL file</option>
+            </select>
+            <label class="upload"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15v5h16v-5M12 15V4m-5 5 5-5 5 5"/></svg>Load STL<input type="file" id="stl" accept=".stl"></label>
+          </div>
+          <div class="pair">
+            <label>Flow mode<select id="mode"><option value="0">External</option><option id="fan" value="2">Sealed inlet</option><option id="internal" value="1">Internal</option></select></label>
+            <label>Flow axis<select id="axis"><option value="0">X</option><option value="1">Y</option><option value="2" selected>Z</option></select></label>
+          </div>
+          <details id="ports" hidden>
+            <summary>Ports</summary>
+            <div class="pair">
+              <label><span class="key">Inlet</span><select id="inPort"></select></label>
+              <label><span class="key out">Outlet</span><select id="outPort"></select></label>
+            </div>
+          </details>
+          <div class="range">
+            <div class="row"><label for="enclosure">Enclosure size</label><output id="enclosureVal" for="enclosure">1.00×</output></div>
+            <input id="enclosure" type="range" min="1" max="3" step="0.05" value="1" aria-describedby="cellSize" title="Scale each side of the enclosure at the current cell count">
+            <span class="muted" id="cellSize"></span>
+          </div>
+          <details>
+            <summary>Domain padding</summary>
+            <div class="pair">
+              <label>Upstream<input type="number" id="up" step="any" min="0.2" max="10" value="1.5" required></label>
+              <label>Downstream<input type="number" id="down" step="any" min="0.3" max="10" value="1.75" required></label>
+              <label>Sides<input type="number" id="side" step="any" min="0.15" max="10" value="0.75" required></label>
+            </div>
+          </details>
+          <details>
+            <summary>Rotate part</summary>
+            <div class="range"><div class="row"><label for="turnX">Around X</label><output id="turnXVal" for="turnX">0°</output></div><input id="turnX" type="range" min="-90" max="90" step="1" value="0"></div>
+            <div class="range"><div class="row"><label for="turnY">Around Y</label><output id="turnYVal" for="turnY">0°</output></div><input id="turnY" type="range" min="-90" max="90" step="1" value="0"></div>
+            <div class="range"><div class="row"><label for="turnZ">Around Z</label><output id="turnZVal" for="turnZ">0°</output></div><input id="turnZ" type="range" min="-90" max="90" step="1" value="0"></div>
+          </details>
+        </section>
+        <section>
+          <h2>Simulation</h2>
+          <div class="range"><div class="row"><label for="grid">Longest base axis</label><output id="gridVal" for="grid">96 cells</output></div><input id="grid" type="range" min="24" max="160" step="8" value="96"></div>
+          <label class="row">Refinement
+            <select id="budget" title="Maximum number of 8 × 8 × 8 fine blocks">
+              <option value="0">Off · Uniform</option>
+              <option value="32">2× · 32 blocks</option><option value="64">2× · 64 blocks</option>
+              <option value="128">2× · 128 blocks</option><option value="256">2× · 256 blocks</option>
+              <option value="512">2× · 512 blocks</option><option value="1024" selected>2× · 1024 blocks</option>
+            </select>
+          </label>
+          <div class="range"><div class="row"><label for="inlet">Inlet speed</label><output id="inletVal" for="inlet">0.060</output></div><input id="inlet" type="range" min="0.01" max="0.1" step="0.005" value="0.06"></div>
+          <div class="range" id="windRow" hidden><div class="row"><label for="wind">Outside air speed</label><output id="windVal" for="wind">0.000</output></div><input id="wind" type="range" min="0" max="0.1" step="0.005" value="0" title="Air flowing past the part along the flow axis. 0 is still air"></div>
+          <label class="row">Reynolds number<input type="number" id="re" min="5" max="10000000" value="200000" required></label>
+          <div id="effective" hidden></div>
+        </section>
+      </fieldset>
+      <fieldset id="display" disabled>
+        <section>
+          <h2>Visualization</h2>
+          <div class="pair">
+            <label>View<select id="section"><option value="">Full 3D</option><option value="X">X section</option><option value="Y">Y section</option><option value="Z">Z section</option></select></label>
+            <label>Field<select id="field"><option value="0">Speed</option><option value="1">Vorticity</option><option value="2">Pressure</option><option value="3">Vortices</option><option value="4">Deflection</option></select></label>
+          </div>
+          <label class="row">Up axis<select id="vertical" title="The STL axis that points up on screen"><option>X</option><option>Y</option><option selected>Z</option></select></label>
+          <label class="row">Real air speed · km/h<input type="number" id="real" min="1" max="400" step="any" placeholder="off" title="Shows speed in m/s and pressure in Pa for air at 1.2 kg/m³"></label>
+          <div class="muted" id="realNote" hidden></div>
+          <div class="range" id="positionRow" hidden>
+            <div class="row"><label for="position">Section position</label><output id="positionVal" for="position">50%</output></div>
+            <input id="position" type="range" min="0" max="100" step="0.1" value="50">
+          </div>
+          <div id="layers">
+            <label class="row">Mesh<select id="mesh"><option value="solid">Solid</option><option value="glass">Translucent</option><option value="wire">Wireframe</option><option value="none">Hidden</option></select></label>
+            <div class="row"><label class="layer"><input type="checkbox" id="volume" checked>Volume</label><input id="opacity" aria-label="Volume opacity" type="range" min="0.05" max="1.5" step="0.05" value="0.55"></div>
+            <div class="row"><label class="layer"><input type="checkbox" id="iso">Isosurface</label><input id="threshold" aria-label="Isosurface threshold" type="range" min="0.02" max="0.98" step="0.01" value="0.38" disabled></div>
+            <label class="layer"><input type="checkbox" id="particles" checked>Particle trails</label>
+            <div class="row" id="blockRow"><label class="layer"><input type="checkbox" id="blocks">Refined blocks</label><output id="active" for="budget"></output></div>
+          </div>
+          <label class="layer"><input type="checkbox" id="vectors"><span id="vectorLabel">Velocity vectors</span></label>
+        </section>
+      </fieldset>
+    </aside>
+  </main>
+  <script type="module" src="./host.js"></script>
+</body>
+</html>

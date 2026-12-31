@@ -1,0 +1,712 @@
+namespace flow_sim
+
+// Entry point, effect wiring, and safe C/WASM32 ABI exports for the full 3D D3Q19 LBM simulator.
+
+pub struct SimState {
+    raw_tris: Vec<Triangle>
+    shifted_tris: Vec<Triangle>
+    openings: Vec<Opening>
+    mode: FlowMode
+    axis: FlowAxis
+    inlet_id: u32
+    outlet_id: u32
+    max_axis_cells: u64
+    padding: DomainPadding
+    field: LbmField
+    params: LbmParams
+    narrowing: f32
+    inlet_cells: Vec<u32>
+}
+
+priv fn axis_from_u32(axis: u32) -> FlowAxis {
+    match axis {
+        0 => .X
+        1 => .Y
+        _ => .Z
+    }
+}
+
+priv fn mode_from_u32(m: u32) -> FlowMode {
+    match m {
+        1 => .Internal
+        2 => .Fan
+        _ => .External
+    }
+}
+
+priv fn preset_tris(preset: u32) -> Vec<Triangle> {
+    match preset {
+        1 => build_venturi_pipe_stl(2.6, 0.55, 0.30, 24, 48)
+        2 => build_cylinder_stl(0.0, 0.0, 0.35, -0.5, 0.5, 64)
+        _ => build_sphere_stl(0.0, 0.0, 0.0, 0.4, 28, 56)
+    }
+}
+
+priv fn collect_inlet_cells(cell_type: [u32]) -> Vec<u32> fails { SimError } {
+    let out: Vec<u32> = []
+    let has_outlet = false
+    for i in 0..cell_type.len() {
+        if cell_type[i] == CELL_INLET {
+            out.push(i.to_u32())
+        } else if cell_type[i] == CELL_OUTLET || cell_type[i] == CELL_OPEN {
+            has_outlet = true
+        }
+    }
+    if out.len() == 0 || !has_outlet { fail SimError { code: 24, detail: out.len() } }
+    out
+}
+
+priv const AUTO_PORT: u32 = 4_294_967_295
+
+// Automatic ports are the two extremes along the selected flow axis.
+priv fn select_ports(openings: [Opening], inlet: u32, outlet: u32) -> (u32, u32) {
+    if openings.len() < 2 { return (0, 0) }
+    let a = inlet
+    let b = outlet
+    if a.to_u64() >= openings.len() {
+        a = 0
+        for i in 1..openings.len() {
+            if openings[i].centroid.z < openings[a.to_u64()].centroid.z { a = i.to_u32() }
+        }
+    }
+    if b.to_u64() >= openings.len() || b == a {
+        b = if a == 0 { 1 } else { 0 }
+        for i in 0..openings.len() {
+            if i != a.to_u64() && openings[i].centroid.z > openings[b.to_u64()].centroid.z { b = i.to_u32() }
+        }
+    }
+    (a, b)
+}
+
+priv const MAX_PORT_SPEED: f32 = 0.1
+
+/// How many times faster the air leaves than it enters, from the port areas (at least 1).
+priv fn port_narrowing(mode: FlowMode, openings: [Opening], inlet_id: u32, outlet_id: u32) -> f32 {
+    if mode == .External { return 1.0 }
+    let inlet: f32 = 0.0
+    let outlet: f32 = 0.0
+    for i in 0..openings.len() {
+        let op = openings[i]
+        if op.id == inlet_id { inlet = op.area }
+        else if mode == .Fan || op.id == outlet_id { outlet += op.area }
+    }
+    if outlet > 0.0 { std.f32.max(inlet / outlet, 1.0) } else { 1.0 }
+}
+
+priv fn choose_inlet_dir(mode: FlowMode, openings: [Opening], inlet_id: u32) -> Vec3 {
+    match mode {
+        .External => Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        .Internal | .Fan => {
+            for i in 0..openings.len() {
+                if openings[i].id == inlet_id {
+                    // Opening normal points outward; flow enters inward (-normal).
+                    return Vec3.scale(openings[i].normal, -1.0).normalize()
+                }
+            }
+            Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        }
+    }
+}
+
+priv fn build_state_from_tris(
+    move raw_tris: Vec<Triangle>,
+    axis: FlowAxis,
+    mode: FlowMode,
+    max_axis_cells: u64,
+    padding: DomainPadding,
+    inlet_id_req: u32,
+    outlet_id_req: u32,
+    u_inlet: f32,
+    reynolds: f32,
+    enclosure: f32 = 1.0,
+    turn: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+) -> SimState fails { SimError } {
+    let (shifted, domain, dims) = build_domain_for_stl(raw_tris, mode, padding, max_axis_cells, axis, enclosure)?
+    let openings = detect_openings(shifted)
+    if openings.len() == 0 { openings = detect_ports(shifted, domain)? }
+    let width = domain.stl_max_x - domain.stl_min_x
+    if turn.len_sq() > 0.0 {
+        // Find the ports before turning so that they keep their numbers, then turn them along.
+        let from = shifted[0].v0
+        let turned = turn_tris(raw_tris, turn)
+        let (moved, refit, size) = build_domain_for_stl(turned, mode, padding, max_axis_cells, axis, enclosure)?
+        shifted = move moved
+        domain = refit
+        dims = size
+        let to = shifted[0].v0
+        for i in 0..openings.len() {
+            openings[i].centroid = Vec3.add(turn_oriented(Vec3.sub(openings[i].centroid, from), axis, turn), to)
+            openings[i].normal = turn_oriented(openings[i].normal, axis, turn)
+        }
+    }
+    validate_lbm_budget(dims)?
+    if mode != .External && openings.len() < 2 {
+        fail SimError { code: 23, detail: openings.len() }
+    }
+    let (inlet_id, outlet_id) = select_ports(openings, inlet_id_req, outlet_id_req)
+    let vox = voxelize_mesh(shifted, domain, dims, mode, openings, inlet_id, outlet_id)
+    let inlet_cells = collect_inlet_cells(vox.cell_type)?
+    let field = LbmField.new(move vox)
+    let inlet_dir = choose_inlet_dir(mode, openings, inlet_id)
+    let char_cells = match mode {
+        .External => std.f32.max(width / domain.h, 6.0)
+        .Internal | .Fan => {
+            if openings.len() > 0 {
+                std.f32.max((openings[inlet_id.to_u64()].radius * 2.0) / domain.h, 6.0)
+            } else {
+                std.f32.min(dims.nx.to_f32(), dims.ny.to_f32()) * 0.5
+            }
+        }
+    }
+    let narrowing = port_narrowing(mode, openings, inlet_id, outlet_id)
+    // The lattice is only accurate well below its speed of sound, also in the narrower port.
+    let u_max = MAX_PORT_SPEED / narrowing
+    let params = LbmParams.new(if mode == .External { u_inlet } else { std.f32.min(u_inlet, u_max) }, reynolds, char_cells, inlet_dir)
+    params.driven = mode != .External
+    // Still until sim_set_wind.
+    if mode == .Fan { params.wind = 0.0 }
+    field.seed_equilibrium(params, mode)
+    SimState {
+        raw_tris
+        shifted_tris: shifted
+        openings
+        mode
+        axis
+        inlet_id
+        outlet_id
+        max_axis_cells
+        padding
+        field
+        params
+        narrowing
+        inlet_cells
+    }
+}
+
+priv fn copy_f32_slice(src: [f32], mut dst: [f32]) -> i32 {
+    if dst.len() < src.len() {
+        return -2
+    }
+    for i in 0..src.len() {
+        dst[i] = src[i]
+    }
+    src.len().to_i32()
+}
+
+priv fn copy_u32_slice(src: [u32], mut dst: [u32]) -> i32 {
+    if dst.len() < src.len() {
+        return -2
+    }
+    for i in 0..src.len() {
+        dst[i] = src[i]
+    }
+    src.len().to_i32()
+}
+
+priv fn copy_str_to_slice(src: str, mut dst: [u8]) -> i32 {
+    let n = src.len()
+    if dst.len() < n {
+        return -2
+    }
+    for i in 0..n {
+        dst[i] = src.byte(i)
+    }
+    n.to_i32()
+}
+
+@export("sim_init")
+pub fn sim_init(
+    max_axis_cells: u32,
+    preset: u32,
+    mode: u32,
+    u_inlet: f32,
+    reynolds: f32,
+    pad_up: f32,
+    pad_dn: f32,
+    pad_lat: f32,
+    enclosure: f32 = 1.0,
+) -> u64 {
+    let tris = preset_tris(preset)
+    let pad = DomainPadding { upstream: pad_up, downstream: pad_dn, lateral: pad_lat }
+    let st_res = try build_state_from_tris(move tris, .Z, mode_from_u32(mode), max_axis_cells.to_u64(), pad, AUTO_PORT, AUTO_PORT, u_inlet, reynolds, enclosure)
+    let .Ok(state) = st_res else { return 0 }
+    match std.hot.try_box_new(move state) {
+        .Ok(h) => h
+        .Err(_) => 0
+    }
+}
+
+@export("sim_free")
+pub fn sim_free(handle: u64) -> i32 {
+    if handle == 0 { return -1 }
+    if std.hot.try_box_drop<SimState>(handle) { 0 } else { -1 }
+}
+
+@export("sim_load_stl")
+pub fn sim_load_stl(
+    handle: u64,
+    stl_bytes: [u8],
+    axis: u32,
+    mode: u32,
+    max_axis_cells: u32,
+    pad_up: f32,
+    pad_dn: f32,
+    pad_lat: f32,
+    u_inlet: f32,
+    reynolds: f32,
+    enclosure: f32 = 1.0,
+) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let pad = DomainPadding { upstream: pad_up, downstream: pad_dn, lateral: pad_lat }
+    let rc: i32 = try {
+        let tris = parse_stl(stl_bytes)?
+        st = build_state_from_tris(move tris, axis_from_u32(axis), mode_from_u32(mode), max_axis_cells.to_u64(), pad, AUTO_PORT, AUTO_PORT, u_inlet, reynolds, enclosure)?
+        0
+    } catch {
+        e => -(e.code.to_i32())
+    }
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_load_preset")
+pub fn sim_load_preset(
+    handle: u64,
+    preset: u32,
+    axis: u32,
+    mode: u32,
+    max_axis_cells: u32,
+    pad_up: f32,
+    pad_dn: f32,
+    pad_lat: f32,
+    u_inlet: f32,
+    reynolds: f32,
+    enclosure: f32 = 1.0,
+) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let pad = DomainPadding { upstream: pad_up, downstream: pad_dn, lateral: pad_lat }
+    let rc: i32 = try {
+        let tris = preset_tris(preset)
+        st = build_state_from_tris(move tris, axis_from_u32(axis), mode_from_u32(mode), max_axis_cells.to_u64(), pad, AUTO_PORT, AUTO_PORT, u_inlet, reynolds, enclosure)?
+        0
+    } catch {
+        e => -(e.code.to_i32())
+    }
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_rebuild")
+pub fn sim_rebuild(
+    handle: u64,
+    axis: u32,
+    mode: u32,
+    max_axis_cells: u32,
+    inlet_id: u32,
+    outlet_id: u32,
+    pad_up: f32,
+    pad_dn: f32,
+    pad_lat: f32,
+    u_inlet: f32,
+    reynolds: f32,
+    enclosure: f32 = 1.0,
+    turn_x: f32 = 0.0,
+    turn_y: f32 = 0.0,
+    turn_z: f32 = 0.0,
+) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let pad = DomainPadding { upstream: pad_up, downstream: pad_dn, lateral: pad_lat }
+    let raw_copy: Vec<Triangle> = Vec.with_capacity(st.raw_tris.len())
+    for i in 0..st.raw_tris.len() {
+        raw_copy.push(st.raw_tris[i])
+    }
+    let rc: i32 = try {
+        st = build_state_from_tris(move raw_copy, axis_from_u32(axis), mode_from_u32(mode), max_axis_cells.to_u64(), pad, inlet_id, outlet_id, u_inlet, reynolds, enclosure, Vec3 { x: turn_x, y: turn_y, z: turn_z })?
+        0
+    } catch {
+        e => -(e.code.to_i32())
+    }
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+/// Sets the speed of the air outside a sealed inlet and restarts the flow from it.
+@export("sim_set_wind")
+pub fn sim_set_wind(handle: u64, wind: f32) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    if st.mode == .Fan {
+        st.params.wind = std.f32.clamp(wind, 0.0, 0.1)
+        st.field.seed_equilibrium(st.params, st.mode)
+    }
+    let _ = std.hot.try_box_put(handle, move st)
+    0
+}
+
+@export("sim_get_nx")
+pub fn sim_get_nx(handle: u64) -> u32 {
+    std.hot.try_with_box<SimState, u32>(handle) { st => st.field.dims.nx.to_u32() } ?? 0
+}
+
+@export("sim_get_ny")
+pub fn sim_get_ny(handle: u64) -> u32 {
+    std.hot.try_with_box<SimState, u32>(handle) { st => st.field.dims.ny.to_u32() } ?? 0
+}
+
+@export("sim_get_nz")
+pub fn sim_get_nz(handle: u64) -> u32 {
+    std.hot.try_with_box<SimState, u32>(handle) { st => st.field.dims.nz.to_u32() } ?? 0
+}
+
+@export("sim_get_field_len")
+pub fn sim_get_field_len(handle: u64) -> u32 {
+    std.hot.try_with_box<SimState, u32>(handle) { st => st.field.dims.total_cells().to_u32() } ?? 0
+}
+
+@export("sim_get_f_len")
+pub fn sim_get_f_len(handle: u64) -> u32 {
+    std.hot.try_with_box<SimState, u32>(handle) { st => (st.field.dims.total_cells() * D3Q19_Q).to_u32() } ?? 0
+}
+
+@export("sim_get_domain_info")
+pub fn sim_get_domain_info(handle: u64, mut out: [f32]) -> i32 {
+    if out.len() < 16 { return -2 }
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let d = st.field.domain
+    let p = st.params
+    out[0] = d.lx
+    out[1] = d.ly
+    out[2] = d.lz
+    out[3] = d.h
+    out[4] = d.stl_min_x
+    out[5] = d.stl_min_y
+    out[6] = d.stl_min_z
+    out[7] = d.stl_max_x
+    out[8] = d.stl_max_y
+    out[9] = d.stl_max_z
+    out[10] = p.inlet_dir_x
+    out[11] = p.inlet_dir_y
+    out[12] = p.inlet_dir_z
+    out[13] = p.tau
+    out[14] = p.u_inlet
+    out[15] = st.field.fluid_cell_count().to_f32()
+    if out.len() >= 20 {
+        out[16] = st.inlet_id.to_f32()
+        out[17] = st.outlet_id.to_f32()
+        out[18] = 18.0 * p.smagorinsky_c * p.smagorinsky_c
+        out[19] = 3.0 * p.u_inlet * p.char_len_cells / std.f32.max(p.tau - 0.5, 0.8 * p.u_inlet * p.u_inlet)
+    }
+    if out.len() >= 21 { out[20] = st.narrowing }
+    if out.len() >= 23 { out[22] = p.nu }
+    if out.len() >= 22 {
+        // Base cells across the narrowest opening, from its area and longest side. 0 without openings.
+        out[21] = 0.0
+        for i in 0..st.openings.len() {
+            let width = st.openings[i].area / (2.0 * st.openings[i].radius * d.h)
+            if i == 0 || width < out[21] { out[21] = width }
+        }
+    }
+    let _ = std.hot.try_box_put(handle, move st)
+    if out.len() >= 23 { 23 } else if out.len() >= 22 { 22 } else if out.len() >= 21 { 21 } else if out.len() >= 20 { 20 } else { 16 }
+}
+
+@export("sim_get_opening_count")
+pub fn sim_get_opening_count(handle: u64) -> u32 {
+    std.hot.try_with_box<SimState, u32>(handle) { st => st.openings.len().to_u32() } ?? 0
+}
+
+@export("sim_copy_openings")
+pub fn sim_copy_openings(handle: u64, mut out: [f32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let need = st.openings.len() * 8
+    let rc: i32 = if out.len() < need {
+        -2
+    } else {
+        for i in 0..st.openings.len() {
+            let op = st.openings[i]
+            let b = i * 8
+            out[b] = op.id.to_f32()
+            out[b + 1] = op.centroid.x
+            out[b + 2] = op.centroid.y
+            out[b + 3] = op.centroid.z
+            out[b + 4] = op.normal.x
+            out[b + 5] = op.normal.y
+            out[b + 6] = op.normal.z
+            out[b + 7] = op.radius
+        }
+        need.to_i32()
+    }
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_get_mesh_vertex_count")
+pub fn sim_get_mesh_vertex_count(handle: u64) -> u32 {
+    std.hot.try_with_box<SimState, u32>(handle) { st => (st.shifted_tris.len() * 3).to_u32() } ?? 0
+}
+
+@export("sim_copy_mesh_verts")
+pub fn sim_copy_mesh_verts(handle: u64, mut out: [f32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let need = st.shifted_tris.len() * 18
+    let rc: i32 = if out.len() < need {
+        -2
+    } else {
+        for i in 0..st.shifted_tris.len() {
+            let t = st.shifted_tris[i]
+            let b = i * 18
+            out[b] = t.v0.x; out[b + 1] = t.v0.y; out[b + 2] = t.v0.z
+            out[b + 3] = t.normal.x; out[b + 4] = t.normal.y; out[b + 5] = t.normal.z
+            out[b + 6] = t.v1.x; out[b + 7] = t.v1.y; out[b + 8] = t.v1.z
+            out[b + 9] = t.normal.x; out[b + 10] = t.normal.y; out[b + 11] = t.normal.z
+            out[b + 12] = t.v2.x; out[b + 13] = t.v2.y; out[b + 14] = t.v2.z
+            out[b + 15] = t.normal.x; out[b + 16] = t.normal.y; out[b + 17] = t.normal.z
+        }
+        need.to_i32()
+    }
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_get_inlet_cell_count")
+pub fn sim_get_inlet_cell_count(handle: u64) -> u32 {
+    std.hot.try_with_box<SimState, u32>(handle) { st => st.inlet_cells.len().to_u32() } ?? 0
+}
+
+@export("sim_copy_inlet_cells")
+pub fn sim_copy_inlet_cells(handle: u64, mut out: [u32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let rc = copy_u32_slice(st.inlet_cells, mut out)
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_copy_cell_type")
+pub fn sim_copy_cell_type(handle: u64, mut out: [u32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let rc = copy_u32_slice(st.field.cell_type, mut out)
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+// Low 3 bits are the boundary condition, then 8 bits of wet children, a wall flag
+// and the direction of the nearest surface.
+// The mask stays fixed even when a block retires, so its physical volume never changes.
+@export("sim_copy_amr_cells")
+pub fn sim_copy_amr_cells(handle: u64, mut out: [u32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let d = st.field.dims
+    let n = d.total_cells()
+    let rc: i32 = if out.len() < n {
+        -2
+    } else {
+        let dual = GridDims { nx: d.nx * 2, ny: d.ny * 2, nz: d.nz * 2 }
+        let domain = st.field.domain
+        domain.h *= 0.5
+        let fine = voxelize_mesh(st.shifted_tris, domain, dual, st.mode, st.openings, st.inlet_id, st.outlet_id, st.field.cell_type)
+        for i in 0..n {
+            let ct = st.field.cell_type[i]
+            // Inlet, outlet and open boundary reservoirs run at the coarse time step.
+            if ct >= CELL_INLET {
+                out[i] = ct + 255 * 8
+                continue
+            }
+            let x = 2 * (i % d.nx)
+            let y = 2 * ((i / d.nx) % d.ny)
+            let z = 2 * (i / d.slice_cells())
+            let mask: u32 = 0
+            let bit: u32 = 1
+            for k in 0..8 {
+                let j = cell_index(dual, x + k % 2, y + (k / 2) % 2, z + k / 4)
+                if fine.cell_type[j] == CELL_FLUID { mask += bit }
+                bit *= 2
+            }
+            let near = mask != 255 || st.field.sdf[i].abs() <= 1.5 * st.field.domain.h
+            out[i] = 4096 * st.field.wall[i] + if mask == 0 { CELL_SOLID } else if near { mask * 8 + 2048 } else { mask * 8 }
+        }
+        n.to_i32()
+    }
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+// Pack the four moments into one GPU binding to leave room for the fine-grid buffers.
+@export("sim_copy_moments")
+pub fn sim_copy_moments(handle: u64, mut out: [f32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let n = st.field.dims.total_cells()
+    let rc: i32 = if out.len() < 4 * n {
+        -2
+    } else {
+        for i in 0..n {
+            out[4 * i] = st.field.u[i]
+            out[4 * i + 1] = st.field.v[i]
+            out[4 * i + 2] = st.field.w[i]
+            out[4 * i + 3] = st.field.rho[i]
+        }
+        (4 * n).to_i32()
+    }
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_copy_f_src")
+pub fn sim_copy_f_src(handle: u64, mut out: [f32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let rc = copy_f32_slice(st.field.f_src, mut out)
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_copy_rho")
+pub fn sim_copy_rho(handle: u64, mut out: [f32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let rc = copy_f32_slice(st.field.rho, mut out)
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_copy_u")
+pub fn sim_copy_u(handle: u64, mut out: [f32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let rc = copy_f32_slice(st.field.u, mut out)
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_copy_v")
+pub fn sim_copy_v(handle: u64, mut out: [f32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let rc = copy_f32_slice(st.field.v, mut out)
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_copy_w")
+pub fn sim_copy_w(handle: u64, mut out: [f32]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let rc = copy_f32_slice(st.field.w, mut out)
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_copy_wgsl_lbm")
+pub fn sim_copy_wgsl_lbm(handle: u64, mut out: [u8]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let ir = LbmShaderIr.new(st.field.dims, st.field.domain, st.params)
+    let rc: i32 = try { copy_str_to_slice(emit_lbm_step_wgsl(ir)?, mut out) } catch { e => -(e.code.to_i32()) }
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_copy_wgsl_vorticity")
+pub fn sim_copy_wgsl_vorticity(handle: u64, mut out: [u8]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<SimState>(handle) else { return -1 }
+    let ir = LbmShaderIr.new(st.field.dims, st.field.domain, st.params)
+    let rc: i32 = try { copy_str_to_slice(emit_vorticity_wgsl(ir)?, mut out) } catch { e => -(e.code.to_i32()) }
+    let _ = std.hot.try_box_put(handle, move st)
+    rc
+}
+
+@export("sim_copy_wgsl_particle_step")
+pub fn sim_copy_wgsl_particle_step(mut out: [u8]) -> i32 {
+    copy_str_to_slice(emit_particle_step_wgsl(), mut out)
+}
+
+@export("sim_copy_wgsl_volume_render")
+pub fn sim_copy_wgsl_volume_render(mut out: [u8]) -> i32 {
+    copy_str_to_slice(emit_volume_render_wgsl(), mut out)
+}
+
+@export("sim_copy_wgsl_mesh_render")
+pub fn sim_copy_wgsl_mesh_render(mut out: [u8]) -> i32 {
+    copy_str_to_slice(emit_mesh_render_wgsl(), mut out)
+}
+
+@export("sim_copy_wgsl_particle_render")
+pub fn sim_copy_wgsl_particle_render(mut out: [u8]) -> i32 {
+    copy_str_to_slice(emit_particle_render_wgsl(), mut out)
+}
+
+@export("sim_copy_wgsl_vector_render")
+pub fn sim_copy_wgsl_vector_render(mut out: [u8]) -> i32 {
+    copy_str_to_slice(emit_vector_render_wgsl(), mut out)
+}
+
+@export("sim_copy_wgsl_line_render")
+pub fn sim_copy_wgsl_line_render(mut out: [u8]) -> i32 {
+    copy_str_to_slice(emit_line_render_wgsl(), mut out)
+}
+
+/// Native CLI runner: runs a baseline 3D D3Q19 LBM check and optionally prints WGSL shaders.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let mode = if args.len() > 0 { args[0] } else { "verify" }
+    let dims = GridDims { nx: 16, ny: 16, nz: 24 }
+    let domain = DomainBox {
+        lx: 1.6, ly: 1.6, lz: 2.4, h: 0.1
+        stl_min_x: 0.4, stl_min_y: 0.4, stl_min_z: 0.5
+        stl_max_x: 1.2, stl_max_y: 1.2, stl_max_z: 1.3
+    }
+    let params = LbmParams.new(0.06, 120.0, 8.0, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    let ir = LbmShaderIr.new(dims, domain, params)
+
+    let rc: u8 = try {
+        if mode == "wgsl-lbm" {
+            std.sys.Stdio.write_out(emit_lbm_step_wgsl(ir)?)?
+            0
+        } else if mode == "wgsl-vort" {
+            std.sys.Stdio.write_out(emit_vorticity_wgsl(ir)?)?
+            0
+        } else if mode == "wgsl-particle-step" {
+            std.sys.Stdio.write_out(emit_particle_step_wgsl())?
+            0
+        } else if mode == "wgsl-volume" {
+            std.sys.Stdio.write_out(emit_volume_render_wgsl())?
+            0
+        } else if mode == "wgsl-mesh" {
+            std.sys.Stdio.write_out(emit_mesh_render_wgsl())?
+            0
+        } else if mode == "wgsl-particle-render" {
+            std.sys.Stdio.write_out(emit_particle_render_wgsl())?
+            0
+        } else if mode == "wgsl-vector" {
+            std.sys.Stdio.write_out(emit_vector_render_wgsl())?
+            0
+        } else if mode == "wgsl-line" {
+            std.sys.Stdio.write_out(emit_line_render_wgsl())?
+            0
+        } else {
+            provide { GpuDispatch.CpuNull, InvariantCheck.Strict, SimConfig.LbmDefault } {
+                let tris = build_sphere_stl(0.0, 0.0, 0.0, 0.4, 12, 20)
+                let st = build_state_from_tris(move tris, .Z, .External, 20, DomainPadding.default_external(), 0, 1, 0.06, 120.0)?
+                for _ in 0..25 {
+                    lbm_step_once(mut st.field, st.params)
+                }
+                verify_lbm_field(st.field, 0.15)?
+                verify_solid_noslip(st.field)?
+                let v_tris = build_venturi_pipe_stl(2.4, 0.52, 0.30, 12, 20)
+                let st_int = build_state_from_tris(move v_tris, .Z, .Internal, 20, DomainPadding.default_internal(), 0, 1, 0.05, 100.0)?
+                for _ in 0..10 {
+                    lbm_step_once(mut st_int.field, st_int.params)
+                }
+                verify_lbm_field(st_int.field, 1.0)?
+                verify_solid_noslip(st_int.field)?
+                let d = st.field.dims
+                let max_spd = st.field.max_speed()
+                let max_vort = st.field.max_vorticity()
+                std.sys.Stdio.write_out("flow_sim 3D LBM ok: ext=${d.nx}x${d.ny}x${d.nz} fluid=${st.field.fluid_cell_count()} solid=${st.field.solid_cell_count()} max_spd=$max_spd max_vort=$max_vort int_openings=${st_int.openings.len()}\n")?
+            }
+            0
+        }
+    } catch {
+        SimError { code, detail } => {
+            std.sys.Stdio.eprintln("flow_sim sim error: code=$code detail=$detail")
+            1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("flow_sim io error: $path ($kind)")
+            1
+        }
+    }
+    rc
+}

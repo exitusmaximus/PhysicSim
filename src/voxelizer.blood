@@ -1,0 +1,711 @@
+namespace flow_sim
+
+// Full 3D STL voxelizer & SDF generator supporting both:
+// - External wind-tunnel flow (solid obstacle immersed in open domain)
+// - Internal cavity flow (flood-filled fluid enclosed by walls + opening ports)
+
+pub const CELL_FLUID: u32 = 0
+pub const CELL_SOLID: u32 = 1
+pub const CELL_INLET: u32 = 2
+pub const CELL_OUTLET: u32 = 3
+pub const CELL_OPEN: u32 = 4
+
+pub struct VoxelGrid {
+    dims: GridDims
+    domain: DomainBox
+    cell_type: Vec<u32>
+    sdf: Vec<f32>
+    /// Direction of the nearest surface as three 6-bit components, plus SHELTERED. 0 away from the part.
+    wall: Vec<u32>
+}
+
+pub fn cell_index(dims: GridDims, x: u64, y: u64, z: u64) -> u64 {
+    (z * dims.ny + y) * dims.nx + x
+}
+
+/// Exact distance from point `p` to triangle `(a, b, c)`.
+pub fn point_to_triangle_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    let ab = Vec3.sub(b, a)
+    let ac = Vec3.sub(c, a)
+    let ap = Vec3.sub(p, a)
+    let d1 = Vec3.dot(ab, ap)
+    let d2 = Vec3.dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ap.len()
+    }
+    let bp = Vec3.sub(p, b)
+    let d3 = Vec3.dot(ab, bp)
+    let d4 = Vec3.dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return bp.len()
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return Vec3.sub(p, Vec3.add(a, Vec3.scale(ab, v))).len()
+    }
+    let cp = Vec3.sub(p, c)
+    let d5 = Vec3.dot(ab, cp)
+    let d6 = Vec3.dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return cp.len()
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return Vec3.sub(p, Vec3.add(a, Vec3.scale(ac, w))).len()
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        let bc = Vec3.sub(c, b)
+        return Vec3.sub(p, Vec3.add(b, Vec3.scale(bc, w))).len()
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    let closest = Vec3.add(a, Vec3.add(Vec3.scale(ab, v), Vec3.scale(ac, w)))
+    Vec3.sub(p, closest).len()
+}
+
+priv fn flood_mark_exterior(dims: GridDims, wall_mask: [u8], mut ext_mask: Vec<u8>) {
+    let nx = dims.nx
+    let ny = dims.ny
+    let nz = dims.nz
+    let q: Vec<u64> = []
+    // Seed all 6 boundary faces.
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                if x == 0 || x + 1 == nx || y == 0 || y + 1 == ny || z == 0 || z + 1 == nz {
+                    let idx = cell_index(dims, x, y, z)
+                    if wall_mask[idx] == 0 && ext_mask[idx] == 0 {
+                        ext_mask[idx] = 1
+                        q.push(idx)
+                    }
+                }
+            }
+        }
+    }
+    flood_fill(dims, wall_mask, mut ext_mask, mut q)
+}
+
+priv fn flood_fill(dims: GridDims, wall_mask: [u8], mut ext_mask: Vec<u8>, mut q: Vec<u64>) {
+    let nx = dims.nx
+    let ny = dims.ny
+    let nz = dims.nz
+    let head: u64 = 0
+    while head < q.len() {
+        let cur = q[head]
+        head += 1
+        let xy = nx * ny
+        let z = cur / xy
+        let rem = cur % xy
+        let y = rem / nx
+        let x = rem % nx
+
+        if x > 0 {
+            let nb = cur - 1
+            if wall_mask[nb] == 0 && ext_mask[nb] == 0 { ext_mask[nb] = 1; q.push(nb) }
+        }
+        if x + 1 < nx {
+            let nb = cur + 1
+            if wall_mask[nb] == 0 && ext_mask[nb] == 0 { ext_mask[nb] = 1; q.push(nb) }
+        }
+        if y > 0 {
+            let nb = cur - nx
+            if wall_mask[nb] == 0 && ext_mask[nb] == 0 { ext_mask[nb] = 1; q.push(nb) }
+        }
+        if y + 1 < ny {
+            let nb = cur + nx
+            if wall_mask[nb] == 0 && ext_mask[nb] == 0 { ext_mask[nb] = 1; q.push(nb) }
+        }
+        if z > 0 {
+            let nb = cur - xy
+            if wall_mask[nb] == 0 && ext_mask[nb] == 0 { ext_mask[nb] = 1; q.push(nb) }
+        }
+        if z + 1 < nz {
+            let nb = cur + xy
+            if wall_mask[nb] == 0 && ext_mask[nb] == 0 { ext_mask[nb] = 1; q.push(nb) }
+        }
+    }
+}
+
+priv fn stamp_opening_disk(
+    dims: GridDims,
+    h: f32,
+    op: Opening,
+    tag: u8,
+    mut port_mask: Vec<u8>,
+    mut wall_mask: Vec<u8>,
+) {
+    let n = op.normal.normalize()
+    let rad = op.radius + h * 0.75
+    let slab = h * 0.9
+    let x0_f = std.f32.clamp((op.centroid.x - rad) / h, 0.0, (dims.nx - 1).to_f32())
+    let x1_f = std.f32.clamp((op.centroid.x + rad) / h, 0.0, (dims.nx - 1).to_f32())
+    let y0_f = std.f32.clamp((op.centroid.y - rad) / h, 0.0, (dims.ny - 1).to_f32())
+    let y1_f = std.f32.clamp((op.centroid.y + rad) / h, 0.0, (dims.ny - 1).to_f32())
+    let z0_f = std.f32.clamp((op.centroid.z - rad) / h, 0.0, (dims.nz - 1).to_f32())
+    let z1_f = std.f32.clamp((op.centroid.z + rad) / h, 0.0, (dims.nz - 1).to_f32())
+
+    let ix0 = x0_f.to_u64()
+    let ix1 = x1_f.to_u64()
+    let iy0 = y0_f.to_u64()
+    let iy1 = y1_f.to_u64()
+    let iz0 = z0_f.to_u64()
+    let iz1 = z1_f.to_u64()
+    for z in iz0..(iz1 + 1) {
+        let pz = (z.to_f32() + 0.5) * h
+        for y in iy0..(iy1 + 1) {
+            let py = (y.to_f32() + 0.5) * h
+            for x in ix0..(ix1 + 1) {
+                let px = (x.to_f32() + 0.5) * h
+                let d = Vec3.sub(Vec3 { x: px, y: py, z: pz }, op.centroid)
+                let axial = Vec3.dot(d, n)
+                if axial.abs() <= slab {
+                    let radial_sq = d.len_sq() - axial * axial
+                    if radial_sq <= rad * rad {
+                        let idx = cell_index(dims, x, y, z)
+                        if wall_mask[idx] == 0 {
+                            port_mask[idx] = tag
+                            wall_mask[idx] = 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Inclusive cell ranges (x0, x1, y0, y1, z0, z1) around a triangle's bounds grown by `pad`.
+priv fn triangle_cells(t: Triangle, dims: GridDims, h: f32, pad: f32) -> (u64, u64, u64, u64, u64, u64) {
+    let lo = vec3_min(vec3_min(t.v0, t.v1), t.v2)
+    let hi = vec3_max(vec3_max(t.v0, t.v1), t.v2)
+    let mx = (dims.nx - 1).to_f32()
+    let my = (dims.ny - 1).to_f32()
+    let mz = (dims.nz - 1).to_f32()
+    (
+        std.f32.clamp((lo.x - pad) / h, 0.0, mx).to_u64(),
+        std.f32.clamp((hi.x + pad) / h, 0.0, mx).to_u64(),
+        std.f32.clamp((lo.y - pad) / h, 0.0, my).to_u64(),
+        std.f32.clamp((hi.y + pad) / h, 0.0, my).to_u64(),
+        std.f32.clamp((lo.z - pad) / h, 0.0, mz).to_u64(),
+        std.f32.clamp((hi.z + pad) / h, 0.0, mz).to_u64(),
+    )
+}
+
+/// Signed crossing of edge `a -> b` by the ray from (px, py) along +X.
+/// Evaluates from the lower end so both triangles sharing an edge round identically.
+priv fn edge_crossing(a: Vec3, b: Vec3, px: f32, py: f32) -> i32 {
+    let up = b.y > py
+    if (a.y > py) == up { return 0 }
+    let lo = if up { a } else { b }
+    let hi = if up { b } else { a }
+    if px >= lo.x + (py - lo.y) / (hi.y - lo.y) * (hi.x - lo.x) { return 0 }
+    if up { 1 } else { -1 }
+}
+
+/// Marks cells whose center is inside a closed mesh, by winding number along +Z.
+/// Nonzero winding keeps overlapping CAD bodies solid, holes and cavities stay empty.
+priv fn mark_inside(tris: [Triangle], dims: GridDims, h: f32, mut wall_mask: Vec<u8>) {
+    let n = dims.total_cells()
+    let xy = dims.slice_cells()
+    let winding: Vec<i32> = Vec.filled(n, 0)
+    for ti in 0..tris.len() {
+        let t = tris[ti]
+        let (ix0, ix1, iy0, iy1, _, _) = triangle_cells(t, dims, h, 0.0)
+        let z_lo = std.f32.min(std.f32.min(t.v0.z, t.v1.z), t.v2.z)
+        let z_hi = std.f32.max(std.f32.max(t.v0.z, t.v1.z), t.v2.z)
+        for y in iy0..(iy1 + 1) {
+            let py = (y.to_f32() + 0.5) * h
+            for x in ix0..(ix1 + 1) {
+                let px = (x.to_f32() + 0.5) * h
+                let turn = edge_crossing(t.v0, t.v1, px, py) + edge_crossing(t.v1, t.v2, px, py) + edge_crossing(t.v2, t.v0, px, py)
+                if turn == 0 { continue }
+                let slope = t.normal.x * (px - t.v0.x) + t.normal.y * (py - t.v0.y)
+                let hit = if t.normal.z == 0.0 { z_lo } else { std.f32.clamp(t.v0.z - slope / t.normal.z, z_lo, z_hi) }
+                let z = std.f32.max(hit / h - 0.5, 0.0).ceil().to_u64()
+                if z < dims.nz { winding[cell_index(dims, x, y, z)] += turn }
+            }
+        }
+    }
+    for i in 0..n {
+        if i >= xy { winding[i] += winding[i - xy] }
+        if winding[i] != 0 { wall_mask[i] = 1 }
+    }
+}
+
+/// D3Q19 diagonals leak through walls thinner than two bands. Thicken only those,
+/// evenly about their middle, by finding the wall's far side behind the nearest face.
+priv fn seal_thin_walls(
+    tris: [Triangle],
+    dims: GridDims,
+    h: f32,
+    band: f32,
+    sdf: [f32],
+    nearest: [u32],
+    mut wall_mask: Vec<u8>,
+) {
+    for ti in 0..tris.len() {
+        let t = tris[ti]
+        let (ix0, ix1, iy0, iy1, iz0, iz1) = triangle_cells(t, dims, h, 2.0 * band)
+        for z in iz0..(iz1 + 1) {
+            for y in iy0..(iy1 + 1) {
+                for x in ix0..(ix1 + 1) {
+                    let idx = cell_index(dims, x, y, z)
+                    if wall_mask[idx] == 1 || sdf[idx] > band { continue }
+                    let face = tris[nearest[idx].to_u64()]
+                    if Vec3.dot(face.normal, t.normal) > -0.5 { continue }
+                    let p = Vec3 { x: (x.to_f32() + 0.5) * h, y: (y.to_f32() + 0.5) * h, z: (z.to_f32() + 0.5) * h }
+                    // Equal signs mean two walls facing each other across a gap.
+                    if Vec3.dot(Vec3.sub(p, face.v0), face.normal) * Vec3.dot(Vec3.sub(p, t.v0), t.normal) >= 0.0 { continue }
+                    if sdf[idx] + point_to_triangle_dist(p, t.v0, t.v1, t.v2) <= 2.0 * band { wall_mask[idx] = 1 }
+                }
+            }
+        }
+    }
+}
+
+/// Marks air cells whose straight ray along (dx, dy, dz) leaves the domain unobstructed.
+priv fn trace_out(dims: GridDims, wall_mask: [u8], dx: i64, dy: i64, dz: i64) -> Vec<u8> {
+    let nx = dims.nx.to_i64()
+    let ny = dims.ny.to_i64()
+    let nz = dims.nz.to_i64()
+    let ray: Vec<u8> = Vec.filled(dims.total_cells(), 0)
+    // Visit the cell ahead first, so each ray is one lookup.
+    for k in 0..nz {
+        let z = if dz > 0 { nz - 1 - k } else { k }
+        for j in 0..ny {
+            let y = if dy > 0 { ny - 1 - j } else { j }
+            for i in 0..nx {
+                let x = if dx > 0 { nx - 1 - i } else { i }
+                let idx = ((z * ny + y) * nx + x).to_u64()
+                let ax = x + dx
+                let ay = y + dy
+                let az = z + dz
+                ray[idx] = if wall_mask[idx] == 1 { 0 }
+                    else if ax < 0 || ax >= nx || ay < 0 || ay >= ny || az < 0 || az >= nz { 1 }
+                    else { ray[((az * ny + ay) * nx + ax).to_u64()] }
+            }
+        }
+    }
+    ray
+}
+
+/// Marks the air inside cavities: cells that see out along at most 9 of the 13 grid lines.
+/// That is what remains just inside a flat mouth; an outside corner still sees 10.
+priv fn mark_sheltered(dims: GridDims, wall_mask: [u8]) -> Vec<u8> {
+    let n = dims.total_cells()
+    let seen: Vec<u8> = Vec.filled(n, 0)
+    for d in 0..13 {
+        let dx = (d % 3).to_i64() - 1
+        let dy = ((d / 3) % 3).to_i64() - 1
+        let dz = (d / 9).to_i64() - 1
+        let ahead = trace_out(dims, wall_mask, dx, dy, dz)
+        let behind = trace_out(dims, wall_mask, 0 - dx, 0 - dy, 0 - dz)
+        for i in 0..n { if ahead[i] == 1 || behind[i] == 1 { seen[i] += 1 } }
+    }
+    let blocked: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n { if wall_mask[i] == 1 || seen[i] <= 9 { blocked[i] = 1 } }
+    // A spot that sees out through several mouths is still inside unless open air reaches it.
+    let open: Vec<u8> = Vec.filled(n, 0)
+    flood_mark_exterior(dims, blocked, mut open)
+    for z in 0..dims.nz {
+        for y in 0..dims.ny {
+            for x in 0..dims.nx {
+                let idx = cell_index(dims, x, y, z)
+                let edge = x == 0 || x + 1 == dims.nx || y == 0 || y + 1 == dims.ny || z == 0 || z + 1 == dims.nz
+                seen[idx] = if wall_mask[idx] == 0 && !edge && open[idx] == 0 { 1 } else { 0 }
+            }
+        }
+    }
+    seen
+}
+
+priv const MIN_PORT_CELLS: u64 = 4
+
+/// Finds the largest sheltered cavity with at least two separate mouths.
+/// Returns the mouth number (from 1) of each open cell bordering it, and the mouth count.
+priv fn find_mouths(dims: GridDims, wall_mask: [u8]) -> (Vec<u32>, u32) {
+    let n = dims.total_cells()
+    let nx = dims.nx
+    let xy = dims.slice_cells()
+    let sheltered = mark_sheltered(dims, wall_mask)
+    let best: Vec<u32> = Vec.filled(n, 0)
+    let best_count: u32 = 0
+    let best_size: u64 = 0
+    for start in 0..n {
+        if sheltered[start] != 1 { continue }
+        let cavity: Vec<u64> = [start]
+        sheltered[start] = 2
+        let head: u64 = 0
+        let rim: Vec<u64> = []
+        while head < cavity.len() {
+            let i = cavity[head]
+            head += 1
+            for nb in [i - 1, i + 1, i - nx, i + nx, i - xy, i + xy] {
+                if sheltered[nb] == 1 { sheltered[nb] = 2; cavity.push(nb) }
+                else if sheltered[nb] == 0 && wall_mask[nb] == 0 { rim.push(nb) }
+            }
+        }
+        if cavity.len() <= best_size { continue }
+        // Group touching rim cells, diagonals included, into mouths.
+        let pending: u32 = 4_294_967_295
+        let mouth: Vec<u32> = Vec.filled(n, 0)
+        for i in 0..rim.len() { mouth[rim[i]] = pending }
+        let count: u32 = 0
+        for r in 0..rim.len() {
+            if mouth[rim[r]] != pending { continue }
+            let group: Vec<u64> = [rim[r]]
+            mouth[rim[r]] = count + 1
+            let at: u64 = 0
+            while at < group.len() {
+                let c = group[at]
+                at += 1
+                for z in 0..3 {
+                    for y in 0..3 {
+                        for x in 0..3 {
+                            // Rim cells can lie on a domain face, where a neighbor may not exist.
+                            let nb = c + z * xy + y * nx + x
+                            if nb < xy + nx + 1 || nb - xy - nx - 1 >= n { continue }
+                            nb -= xy + nx + 1
+                            if mouth[nb] == pending { mouth[nb] = count + 1; group.push(nb) }
+                        }
+                    }
+                }
+            }
+            if group.len() >= MIN_PORT_CELLS { count += 1 }
+            else { for i in 0..group.len() { mouth[group[i]] = 0 } }
+        }
+        if count >= 2 {
+            best = move mouth
+            best_count = count
+            best_size = cavity.len()
+        }
+    }
+    (best, best_count)
+}
+
+/// Finds the ports of a closed mesh with real wall thickness, such as a CAD duct.
+/// Always searches at full resolution, so port numbers do not depend on the chosen grid.
+pub fn detect_ports(tris: [Triangle], target: DomainBox) -> Vec<Opening> fails { SimError } {
+    let (moved, domain, dims) = build_domain_for_stl(tris, .Internal, DomainPadding.default_internal(), 96, .Z)?
+    let vox = voxelize_mesh(moved, domain, dims, .External, [], 0, 0)
+    let n = dims.total_cells()
+    let wall_mask: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n { if vox.cell_type[i] == CELL_SOLID { wall_mask[i] = 1 } }
+    let (mouth, count) = find_mouths(dims, wall_mask)
+    let sheltered = mark_sheltered(dims, wall_mask)
+    let shift = Vec3 {
+        x: target.stl_min_x - domain.stl_min_x
+        y: target.stl_min_y - domain.stl_min_y
+        z: target.stl_min_z - domain.stl_min_z
+    }
+    let ports: Vec<Opening> = []
+    for id in 1..(count + 1) {
+        let cells: f32 = 0.0
+        let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let out = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let radius: f32 = 0.0
+        for pass in 0..2 {
+            for i in 0..n {
+                if mouth[i] != id { continue }
+                let x = i % dims.nx
+                let y = (i / dims.nx) % dims.ny
+                let z = i / dims.slice_cells()
+                let p = Vec3 { x: (x.to_f32() + 0.5) * domain.h, y: (y.to_f32() + 0.5) * domain.h, z: (z.to_f32() + 0.5) * domain.h }
+                if pass == 1 {
+                    radius = std.f32.max(radius, Vec3.sub(p, Vec3.scale(sum, 1.0 / cells)).len())
+                    continue
+                }
+                cells += 1.0
+                sum = Vec3.add(sum, p)
+                // Outward is from the cavity cell to the open cell.
+                if x > 0 && sheltered[i - 1] == 1 { out.x += 1.0 }
+                if x + 1 < dims.nx && sheltered[i + 1] == 1 { out.x -= 1.0 }
+                if y > 0 && sheltered[i - dims.nx] == 1 { out.y += 1.0 }
+                if y + 1 < dims.ny && sheltered[i + dims.nx] == 1 { out.y -= 1.0 }
+                if z > 0 && sheltered[i - dims.slice_cells()] == 1 { out.z += 1.0 }
+                if z + 1 < dims.nz && sheltered[i + dims.slice_cells()] == 1 { out.z -= 1.0 }
+            }
+        }
+        let normal = out.normalize()
+        // The mouth surface is half a cell inside the first open layer.
+        let centroid = Vec3.add(Vec3.sub(Vec3.scale(sum, 1.0 / cells), Vec3.scale(normal, 0.5 * domain.h)), shift)
+        ports.push(Opening { id: 0, centroid, normal, radius, area: out.len() * domain.h * domain.h, edge_count: 0 })
+    }
+    sort_openings_by_area_desc(mut ports)
+    ports
+}
+
+/// Tags the mouths of a closed mesh as ports and walls off all air outside its cavity.
+priv fn stamp_mouths(
+    dims: GridDims,
+    h: f32,
+    openings: [Opening],
+    inlet_id: u32,
+    outlet_id: u32,
+    mut port_mask: Vec<u8>,
+    mut wall_mask: Vec<u8>,
+) {
+    let (mouth, _) = find_mouths(dims, wall_mask)
+    let sheltered = mark_sheltered(dims, wall_mask)
+    for i in 0..wall_mask.len() {
+        if sheltered[i] == 0 { wall_mask[i] = 1 }
+        if mouth[i] == 0 { continue }
+        let p = Vec3 {
+            x: ((i % dims.nx).to_f32() + 0.5) * h
+            y: (((i / dims.nx) % dims.ny).to_f32() + 0.5) * h
+            z: ((i / dims.slice_cells()).to_f32() + 0.5) * h
+        }
+        // The port whose disk is nearest owns the cell.
+        let id: u32 = 0
+        let nearest = std.f32.INFINITY
+        for oi in 0..openings.len() {
+            let d = Vec3.sub(p, openings[oi].centroid)
+            let axial = Vec3.dot(d, openings[oi].normal)
+            let radial = std.f32.max(d.len_sq() - axial * axial, 0.0).sqrt()
+            let gap = std.f32.max(axial.abs(), radial - openings[oi].radius)
+            if gap < nearest { nearest = gap; id = openings[oi].id }
+        }
+        port_mask[i] = if id == inlet_id { 2 } else if id == outlet_id { 3 } else { 0 }
+    }
+}
+
+/// Marks every cell touching a marked cell, diagonals included.
+priv fn grow(dims: GridDims, mask: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(mask.len(), 0)
+    for z in 0..dims.nz {
+        for y in 0..dims.ny {
+            for x in 0..dims.nx {
+                if mask[cell_index(dims, x, y, z)] == 0 { continue }
+                for c in z.saturating_sub(1)..std.num.min(z + 2, dims.nz) {
+                    for b in y.saturating_sub(1)..std.num.min(y + 2, dims.ny) {
+                        for a in x.saturating_sub(1)..std.num.min(x + 2, dims.nx) { out[cell_index(dims, a, b, c)] = 1 }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Voxelizes a shifted triangle mesh into a 3D cell_type grid + signed distance field.
+/// - External: cells inside a closed mesh (or on an open shell) and sealed voids are `CELL_SOLID`; z=0 is `CELL_INLET`; the other faces are `CELL_OPEN`.
+/// - Fan: as External, but the inlet port is `CELL_INLET` backed by a solid fan plate, and all faces are `CELL_OPEN`.
+/// - Internal: cavity exterior is `CELL_SOLID`; fluid fills inside the shell; selected inlet/outlet openings are stamped `CELL_INLET`/`CELL_OUTLET`.
+pub fn voxelize_mesh(
+    tris: [Triangle],
+    domain: DomainBox,
+    dims: GridDims,
+    mode: FlowMode,
+    openings: [Opening],
+    inlet_id: u32,
+    outlet_id: u32,
+    parent: [u32] = [],
+) -> VoxelGrid {
+    let n = dims.total_cells()
+    let h = domain.h
+    let surface_band = h * 0.72
+    let sdf: Vec<f32> = Vec.filled(n, domain.lx + domain.ly + domain.lz)
+    let wall_mask: Vec<u8> = Vec.filled(n, 0)
+    let nearest: Vec<u32> = Vec.filled(n, 0)
+    // An open shell has no inside, so only it needs the full band as its wall.
+    let closed = openings.len() == 0 || openings[0].edge_count == 0
+
+    // Step 1: Rasterize narrow distance band around every triangle.
+    let pad_cells: f32 = 1.5
+    for ti in 0..tris.len() {
+        let t = tris[ti]
+        let (ix0, ix1, iy0, iy1, iz0, iz1) = triangle_cells(t, dims, h, h * pad_cells)
+        for z in iz0..(iz1 + 1) {
+            let pz = (z.to_f32() + 0.5) * h
+            for y in iy0..(iy1 + 1) {
+                let py = (y.to_f32() + 0.5) * h
+                for x in ix0..(ix1 + 1) {
+                    let px = (x.to_f32() + 0.5) * h
+                    let d = point_to_triangle_dist(Vec3 { x: px, y: py, z: pz }, t.v0, t.v1, t.v2)
+                    let idx = cell_index(dims, x, y, z)
+                    if d < sdf[idx] {
+                        sdf[idx] = d
+                        nearest[idx] = ti.to_u32()
+                    }
+                    if !closed && d <= surface_band {
+                        wall_mask[idx] = 1
+                    }
+                }
+            }
+        }
+    }
+
+    if closed {
+        mark_inside(tris, dims, h, mut wall_mask)
+        seal_thin_walls(tris, dims, h, surface_band, sdf, nearest, mut wall_mask)
+    }
+
+    let cell_type: Vec<u32> = Vec.filled(n, CELL_FLUID)
+    let port_mask: Vec<u8> = Vec.filled(n, 0)
+
+    match mode {
+        .External | .Fan => {
+            if mode == .Fan && parent.len() == 0 {
+                let inner: Vec<u8> = Vec.filled(n, 0)
+                for i in 0..n { inner[i] = wall_mask[i] }
+                stamp_mouths(dims, h, openings, inlet_id, outlet_id, mut port_mask, mut inner)
+                for i in 0..n { port_mask[i] = if port_mask[i] == 2 { 1 } else { 0 } }
+                // Back the inlet with a plate so the fan only blows into the part.
+                let plate = grow(dims, port_mask)
+                for i in 0..n {
+                    if plate[i] == 1 && port_mask[i] == 0 && inner[i] == 1 { wall_mask[i] = 1 }
+                }
+            } else if mode == .Fan {
+                let coarse = GridDims { nx: dims.nx / 2, ny: dims.ny / 2, nz: dims.nz / 2 }
+                let fan: Vec<u8> = Vec.filled(parent.len(), 0)
+                for i in 0..parent.len() { if parent[i] == CELL_INLET { fan[i] = 1 } }
+                let plate = grow(coarse, fan)
+                let sheltered = mark_sheltered(dims, wall_mask)
+                for i in 0..n {
+                    let up = cell_index(coarse, (i % dims.nx) / 2, ((i / dims.nx) % dims.ny) / 2, i / dims.slice_cells() / 2)
+                    if plate[up] == 1 && parent[up] == CELL_SOLID && sheltered[i] == 0 { wall_mask[i] = 1 }
+                }
+            }
+            let ext_mask: Vec<u8> = Vec.filled(n, 0)
+            flood_mark_exterior(dims, wall_mask, mut ext_mask)
+            for i in 0..n {
+                if ext_mask[i] == 1 {
+                    cell_type[i] = CELL_FLUID
+                } else {
+                    cell_type[i] = CELL_SOLID
+                    sdf[i] = -sdf[i]
+                }
+            }
+            // Assign open wind-tunnel faces.
+            for z in 0..dims.nz {
+                for y in 0..dims.ny {
+                    for x in 0..dims.nx {
+                        let idx = cell_index(dims, x, y, z)
+                        if cell_type[idx] == CELL_SOLID {
+                            continue
+                        }
+                        let side = x == 0 || x + 1 == dims.nx || y == 0 || y + 1 == dims.ny
+                        if mode == .Fan {
+                            if port_mask[idx] == 1 { cell_type[idx] = CELL_INLET }
+                            else if side || z == 0 || z + 1 == dims.nz { cell_type[idx] = CELL_OPEN }
+                        } else if z == 0 {
+                            cell_type[idx] = CELL_INLET
+                        } else if side || z + 1 == dims.nz {
+                            cell_type[idx] = CELL_OPEN
+                        }
+                    }
+                }
+            }
+        }
+        .Internal => {
+            // Seal all detected openings during flood-fill so exterior doesn't leak in.
+            if closed && parent.len() == 0 {
+                stamp_mouths(dims, h, openings, inlet_id, outlet_id, mut port_mask, mut wall_mask)
+            } else if closed {
+                // Fine cells may fill the parent's cavity and any sheltered detail beside it.
+                let sheltered = mark_sheltered(dims, wall_mask)
+                for i in 0..n {
+                    let up = cell_index(GridDims { nx: dims.nx / 2, ny: dims.ny / 2, nz: dims.nz / 2 }, (i % dims.nx) / 2, ((i / dims.nx) % dims.ny) / 2, i / dims.slice_cells() / 2)
+                    if sheltered[i] == 0 && parent[up] != CELL_FLUID { wall_mask[i] = 1 }
+                }
+            }
+            for oi in 0..openings.len() {
+                if closed { break }
+                let op = openings[oi]
+                let tag: u8 = if parent.len() > 0 { 0 } else if op.id == inlet_id { 2 } else if op.id == outlet_id { 3 } else { 0 }
+                stamp_opening_disk(dims, h, op, tag, mut port_mask, mut wall_mask)
+            }
+            // Seal the actual coarse reservoirs before filling the finer cavity.
+            // Replacing them afterwards can trap small pockets behind the outlet.
+            let nx = dims.nx / 2
+            let xy = dims.slice_cells() / 4
+            for i in 0..parent.len() {
+                if parent[i] != CELL_INLET && parent[i] != CELL_OUTLET { continue }
+                let base = cell_index(dims, 2 * (i % nx), 2 * ((i % xy) / nx), 2 * (i / xy))
+                for k in 0..8 {
+                    let j = base + k % 2 + ((k / 2) % 2) * dims.nx + (k / 4) * dims.slice_cells()
+                    wall_mask[j] = 1
+                    port_mask[j] = parent[i].to_u8()
+                }
+            }
+            let ext_mask: Vec<u8> = Vec.filled(n, 0)
+            flood_mark_exterior(dims, wall_mask, mut ext_mask)
+
+            // Only the sealed cavity connected to the inlet can carry flow.
+            let q: Vec<u64> = []
+            for i in 0..n {
+                if ext_mask[i] == 1 { wall_mask[i] = 1 }
+                if port_mask[i] == 2 { q.push(i) }
+                cell_type[i] = CELL_SOLID
+            }
+            let interior: Vec<u8> = Vec.filled(n, 0)
+            flood_fill(dims, wall_mask, mut interior, mut q)
+            let nx = dims.nx
+            let xy = dims.slice_cells()
+            for i in 0..n {
+                if interior[i] == 0 { continue }
+                cell_type[i] = CELL_FLUID
+                // Boundary faces were excluded above. Keep just the inner face of each port.
+                for nb in [i - 1, i + 1, i - nx, i + nx, i - xy, i + xy] {
+                    if port_mask[nb] > 0 { cell_type[nb] = port_mask[nb].to_u32() }
+                }
+            }
+            for i in 0..n {
+                if cell_type[i] == CELL_SOLID { sdf[i] = -sdf[i] }
+            }
+        }
+    }
+
+    let wall: Vec<u32> = Vec.filled(n, 0)
+    // Only the base grid uses these.
+    if parent.len() == 0 {
+        for i in 0..n { wall_mask[i] = if cell_type[i] == CELL_SOLID { 1 } else { 0 } }
+        let inner = mark_sheltered(dims, wall_mask)
+        for i in 0..n {
+            if sdf[i].abs() < 1.5 * h {
+                wall[i] = pack_normal(tris[nearest[i].to_u64()].normal)
+                if inner[i] == 1 || mode == .Internal { wall[i] += SHELTERED }
+            }
+        }
+    }
+    VoxelGrid { dims, domain, cell_type, sdf, wall }
+}
+
+/// Marks air inside a duct or cavity.
+pub const SHELTERED: u32 = 262_144
+
+pub fn pack_normal(n: Vec3) -> u32 {
+    let bits: u32 = 0
+    for c in [n.z, n.y, n.x] { bits = 64 * bits + (c * 31.0 + 32.5).to_u32() }
+    bits
+}
+
+pub fn unpack_normal(bits: u32) -> Vec3 {
+    if bits == 0 { return Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    Vec3 { x: (bits % 64).to_f32() - 32.0, y: (bits / 64 % 64).to_f32() - 32.0, z: (bits / 4096 % 64).to_f32() - 32.0 }.normalize()
+}
+
+/// Generates an empty open wind-tunnel voxel grid (for baseline tests).
+pub fn empty_tunnel_voxels(dims: GridDims, domain: DomainBox) -> VoxelGrid {
+    let n = dims.total_cells()
+    let cell_type: Vec<u32> = Vec.filled(n, CELL_FLUID)
+    let sdf: Vec<f32> = Vec.filled(n, domain.lx + domain.ly + domain.lz)
+    for z in 0..dims.nz {
+        for y in 0..dims.ny {
+            for x in 0..dims.nx {
+                let idx = cell_index(dims, x, y, z)
+                if z == 0 {
+                    cell_type[idx] = CELL_INLET
+                } else if z + 1 == dims.nz || x == 0 || x + 1 == dims.nx || y == 0 || y + 1 == dims.ny {
+                    cell_type[idx] = CELL_OPEN
+                }
+            }
+        }
+    }
+    let wall: Vec<u32> = Vec.filled(n, 0)
+    VoxelGrid { dims, domain, cell_type, sdf, wall }
+}

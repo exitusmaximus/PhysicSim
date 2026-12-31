@@ -1,0 +1,140 @@
+namespace flow_sim
+
+// Core service boundaries and shared domain types for the full 3D D3Q19 LBM simulator.
+
+@derive(Copy, Eq, Show)
+pub struct SimError {
+    code: u32
+    detail: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct GridDims {
+    nx: u64
+    ny: u64
+    nz: u64
+}
+
+pub fn GridDims.total_cells(d: GridDims) -> u64 {
+    d.nx * d.ny * d.nz
+}
+
+pub fn GridDims.slice_cells(d: GridDims) -> u64 {
+    d.nx * d.ny
+}
+
+@derive(Copy, Eq, Show)
+pub enum FlowAxis {
+    X
+    Y
+    Z
+}
+
+/// External: wind around the part. Internal: only the cavity between two ports.
+/// Fan: a fan sealed onto one port, blowing through the part into still open air.
+@derive(Copy, Eq, Show)
+pub enum FlowMode {
+    External
+    Internal
+    Fan
+}
+
+/// Physical simulation domain in oriented coordinates `[0, lx] x [0, ly] x [0, lz]`.
+/// Isotropic cubic voxels satisfy `lx / nx == ly / ny == lz / nz == h`.
+@derive(Copy, Show)
+pub struct DomainBox {
+    lx: f32
+    ly: f32
+    lz: f32
+    h: f32
+    stl_min_x: f32
+    stl_min_y: f32
+    stl_min_z: f32
+    stl_max_x: f32
+    stl_max_y: f32
+    stl_max_z: f32
+}
+
+/// Padding factors around the STL bounding box for external wind-tunnel mode
+/// (measured as fractions of the STL characteristic cross-size / length).
+@derive(Copy, Show)
+pub struct DomainPadding {
+    upstream: f32
+    downstream: f32
+    lateral: f32
+}
+
+pub fn DomainPadding.default_external() -> DomainPadding {
+    DomainPadding { upstream: 0.75, downstream: 1.75, lateral: 0.6 }
+}
+
+pub fn DomainPadding.default_internal() -> DomainPadding {
+    DomainPadding { upstream: 0.08, downstream: 0.08, lateral: 0.08 }
+}
+
+/// GPU command boundary (upload, dispatch, readback).
+pub service GpuDispatch {
+    fn upload_buffer(buf_id: u32, data: [f32]) -> ()
+    fn dispatch(shader_id: u32, gx: u32, gy: u32, gz: u32) -> ()
+    fn readback(buf_id: u32, mut out: [f32]) -> ()
+}
+
+/// Contract checker for numerical stability and conservation invariants.
+pub service InvariantCheck {
+    fn assert_finite(values: [f32]) -> () fails { SimError }
+    fn assert_positive(values: [f32]) -> () fails { SimError }
+    fn assert_flux_conservation(inlet_flux: f32, outlet_flux: f32, tol: f32) -> () fails { SimError }
+}
+
+/// Read-only simulation parameters supplied to pure/stepped routines.
+pub service SimConfig {
+    fn grid_dims() -> GridDims
+    fn u_inlet() -> f32
+    fn reynolds() -> f32
+    fn mode() -> FlowMode
+}
+
+pub layer GpuDispatch.CpuNull: GpuDispatch {
+    fn upload_buffer(_buf_id: u32, _data: [f32]) -> () {}
+    fn dispatch(_shader_id: u32, _gx: u32, _gy: u32, _gz: u32) -> () {}
+    fn readback(_buf_id: u32, mut _out: [f32]) -> () {}
+}
+
+pub layer InvariantCheck.Strict: InvariantCheck {
+    fn assert_finite(values: [f32]) -> () fails { SimError } {
+        for i in 0..values.len() {
+            let v = values[i]
+            if v.is_nan() || v.is_infinite() {
+                fail SimError { code: 1, detail: i }
+            }
+        }
+    }
+
+    fn assert_positive(values: [f32]) -> () fails { SimError } {
+        for i in 0..values.len() {
+            let v = values[i]
+            if v.is_nan() || v.is_infinite() || v <= 0.0 {
+                fail SimError { code: 4, detail: i }
+            }
+        }
+    }
+
+    fn assert_flux_conservation(inlet_flux: f32, outlet_flux: f32, tol: f32) -> () fails { SimError } {
+        if inlet_flux.is_nan() || outlet_flux.is_nan() {
+            fail SimError { code: 2, detail: 0 }
+        }
+        let denom = if inlet_flux.abs() > 0.000001 { inlet_flux.abs() } else { 1.0 }
+        let rel = (outlet_flux - inlet_flux).abs() / denom
+        if rel > tol {
+            let scaled = (rel * 1_000_000.0).to_u64()
+            fail SimError { code: 3, detail: scaled }
+        }
+    }
+}
+
+pub layer SimConfig.LbmDefault: SimConfig {
+    fn grid_dims() -> GridDims { GridDims { nx: 16, ny: 16, nz: 24 } }
+    fn u_inlet() -> f32 { 0.06 }
+    fn reynolds() -> f32 { 120.0 }
+    fn mode() -> FlowMode { .External }
+}
