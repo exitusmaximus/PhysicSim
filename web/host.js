@@ -699,6 +699,35 @@ function keepPace(s) {
   else if (each < 30) pace.batches = Math.max(pace.batches + 1, Math.floor(pace.batches * Math.min(1.5, 30 / each)));
 }
 
+// One picture of the scene.
+function draw(s, enc) {
+  const rp = enc.beginRenderPass({
+    colorAttachments: [{ view: color.createView(), resolveTarget: ctx.getCurrentTexture().createView(),
+      clearValue: [0, 0, 0, 0], loadOp: "clear", storeOp: "discard" }],
+    depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "discard" },
+  });
+  function layer(key, count, instances = 1, vertexBuffer) {
+    rp.setPipeline(pipes[key]);
+    rp.setBindGroup(0, s[key]);
+    if (vertexBuffer) rp.setVertexBuffer(0, vertexBuffer);
+    rp.draw(count, instances);
+  }
+  if ($("section").value) {
+    layer("volume", 3);
+    if ($("vectors").checked) layer("vectors", 6, s.flags[45] * s.flags[47]);
+  } else {
+    const mesh = $("mesh").value;
+    if ($("volume").checked || $("iso").checked) layer("volume", 3);
+    if (mesh === "solid") layer("solid", s.vertices, 1, s.mesh);
+    if ($("particles").checked) layer("particles", (TRAIL - 1) * 2, PARTICLES);
+    if ($("vectors").checked) layer("vectors", 6, s.vectorCount);
+    if (mesh === "glass" || mesh === "wire") layer("shell", s.vertices, 1, s.mesh);
+    layer("line", s.lineCount, 1, s.lines);
+    if (s.capacity && $("blocks").checked) rp.draw(24, s.capacity, 0, 1);
+  }
+  rp.end();
+}
+
 function frame() {
   if (stopped) return;
   const s = scene;
@@ -714,8 +743,9 @@ function frame() {
         device.queue.submit([enc.finish()]);
       }
     } else pace.frames = 0;
-    const live = running();
+    const live = running(), recording = loop && !loop.done;
     if (live) drive(s);
+    const size = color;
     if (dirty) updateView();
     const enc = device.createCommandEncoder();
     const regrid = regridDue(s);
@@ -726,7 +756,7 @@ function frame() {
     // A zoom or plane change can arrive while a paused frame is still reading back.
     if (cursor && !canRead && !playing) dirty = true;
     if (live || !s.ready || s.ints[24] !== field) {
-      simulate(s, enc, regrid, field);
+      simulate(s, enc, regrid, field, !recording);
       if (readCount) enc.copyBufferToBuffer(s.grid, 0, s.stats, 0, 16);
     }
     if (sample) {
@@ -740,31 +770,9 @@ function frame() {
     const readRecord = live && s.measure && s.recordRead.mapState === "unmapped";
     if (readRecord) enc.copyBufferToBuffer(s.record, 0, s.recordRead, 0, s.record.size);
     if (readInlet) enc.copyBufferToBuffer(s.moments, s.inletCell * 16, s.stats, 32, 16);
-    const rp = enc.beginRenderPass({
-      colorAttachments: [{ view: color.createView(), resolveTarget: ctx.getCurrentTexture().createView(),
-        clearValue: [0, 0, 0, 0], loadOp: "clear", storeOp: "discard" }],
-      depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "discard" },
-    });
-    function draw(key, count, instances = 1, vertexBuffer) {
-      rp.setPipeline(pipes[key]);
-      rp.setBindGroup(0, s[key]);
-      if (vertexBuffer) rp.setVertexBuffer(0, vertexBuffer);
-      rp.draw(count, instances);
-    }
-    if ($("section").value) {
-      draw("volume", 3);
-      if ($("vectors").checked) draw("vectors", 6, s.flags[45] * s.flags[47]);
-    } else {
-      const mesh = $("mesh").value;
-      if ($("volume").checked || $("iso").checked) draw("volume", 3);
-      if (mesh === "solid") draw("solid", s.vertices, 1, s.mesh);
-      if ($("particles").checked) draw("particles", (TRAIL - 1) * 2, PARTICLES);
-      if ($("vectors").checked) draw("vectors", 6, s.vectorCount);
-      if (mesh === "glass" || mesh === "wire") draw("shell", s.vertices, 1, s.mesh);
-      draw("line", s.lineCount, 1, s.lines);
-      if (s.capacity && $("blocks").checked) rp.draw(24, s.capacity, 0, 1);
-    }
-    rp.end();
+    // The last picture stays behind the banner, which leaves the whole graphics card to the recording.
+    // A new window size clears it.
+    if (!recording || color !== size) draw(s, enc);
     device.queue.submit([enc.finish()]);
     if (readRecord) readMeters(s, s.step / SUBSTEPS - 1);
     if (readCount || sample || readInlet) {
@@ -1117,6 +1125,7 @@ function change(a, b) {
 }
 
 async function startLoop() {
+  if (loop?.done) { $("toggle").click(); return; }
   if (loop) { endLoop(); return; }
   if (!$("loopTime").reportValidity()) return;
   const s = scene, size = s.moments.size + s.trails.size;
@@ -1195,8 +1204,8 @@ function endLoop() {
     const enc = device.createCommandEncoder();
     copyLoop(s, enc, loop.count, true);
     device.queue.submit([enc.finish()]);
-    s.ints[24] = 99;
   }
+  s.ints[24] = 99;
   buffers.forEach(b => b.destroy());
   loop = null;
   dirty = true;
@@ -1204,7 +1213,8 @@ function endLoop() {
 }
 
 function showLoop() {
-  $("record").textContent = !loop ? "Record" : loop.done ? "Back to live" : "Cancel";
+  $("record").textContent = !loop ? "Record" : !loop.done ? "Cancel" : playing ? "Stop" : "Play";
+  $("banner").hidden = !loop || loop.done;
   $("speedSlide").disabled = !loop?.done;
   if (!loop) $("loopNote").textContent = "Records the flow once it repeats, then plays it at the real speed.";
 }
@@ -1526,8 +1536,14 @@ async function boot() {
     $("playText").textContent = playing ? "Pause" : "Play";
     $("playIcon").setAttribute("d", playing ? "M5 4h5v16H5zM14 4h5v16h-5z" : "M6 3v18l15-9z");
     dirty = true;
+    showLoop();
   };
-  $("restart").onclick = () => rebuild("restart");
+  // Also the way back from a recording to the live run.
+  $("restart").onclick = () => {
+    endLoop();
+    if (!playing) $("toggle").click();
+    rebuild("restart");
+  };
   rebuild("preset");
   requestAnimationFrame(frame);
 }

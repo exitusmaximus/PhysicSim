@@ -2,6 +2,11 @@
 
 Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
 
+## 0.16.0 · 2026-12-31
+
+- Trails show moving air only. Air slower than about 2% of the set speed shows nothing, instead of dots.
+- Recording stops the live picture and shows a banner. The button then turns into Stop and Play, and the restart button goes back to the live run.
+
 ## 0.15.1 · 2026-12-31
 
 - Cells, walls and Reynolds number are always visible in the Air box.

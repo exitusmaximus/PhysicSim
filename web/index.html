@@ -50,8 +50,10 @@
     .ramp { height: 6px; margin: 7px 0 5px; border-radius: 2px; background: linear-gradient(90deg, #23171b, #4958dd, #2f9ef5, #27d7c3, #4ef983, #96fa50, #dfdc32, #ffa323, #f45c17, #b82008, #900d00); }
     .vorticity .ramp { background: linear-gradient(90deg, #122046, #267af0, #12d2c4, #ffeb73); }
     .pressure .ramp { background: linear-gradient(90deg, #2053ff, #2fbdff 37.5%, #e2eaf2, #ffae46 62.5%, #f03623); }
-    #status { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); text-align: center; width: max-content; max-width: 90%; padding: 13px 20px; background: #121b26f7; border: 1px solid #405369; border-radius: 8px; }
+    #status, #banner { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); text-align: center; width: max-content; max-width: 90%; padding: 13px 20px; background: #121b26f7; border: 1px solid #405369; border-radius: 8px; }
     #status:empty, [hidden] { display: none !important; }
+    #banner { pointer-events: none; font-size: 16px; font-weight: 550; }
+    #banner::before { content: ""; display: inline-block; width: 11px; height: 11px; margin-right: 10px; border-radius: 50%; background: #f04a3c; }
     #status.error { top: 28%; color: #ffd2be; border-color: #91533a; }
     aside { background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; scrollbar-width: thin; font-size: 13px; }
     fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
@@ -147,6 +149,7 @@
         <div class="hint muted" id="hint"></div>
         <span class="mono" id="reading" hidden></span>
       </div>
+      <div id="banner" role="status" hidden>Recording</div>
       <div id="status" role="status">Preparing WebGPU…</div>
     </div>
     <aside aria-label="Simulation controls">

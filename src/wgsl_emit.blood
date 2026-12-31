@@ -1175,10 +1175,9 @@ pub fn emit_particle_render_wgsl() -> str {
     out.push("  var out: VsOut;\n")
     out.push("  out.clip = ru.view_proj * vec4<f32>(sample.xyz, 1.0);\n")
     out.push("  out.col = vec4<f32>(ink, age * age * 0.9 * min(strength, 1.0) * bright);\n")
-    // Still air leaves no trail. Mark it with a dot so that the volume stays visible.
-    out.push("  if (distance(trails[iid * tl].xyz, trails[iid * tl + tl - 1u].xyz) < 0.5 * ru.params1.x) {\n")
-    out.push("    out.col = vec4<f32>(0.5, 0.62, 0.76, select(0.0, 0.8 * bright, seg == 0u));\n")
-    out.push("    out.clip.x += 0.004 * f32(end_i) * out.clip.w;\n  }\n")
+    // Only moving air shows. What counts as still follows the air speed that is set.
+    out.push("  let pace = sample_fields(trails[iid * tl].xyz).x / ru.params0.x;\n")
+    out.push("  out.col.a *= smoothstep(0.01, 0.03, pace);\n")
     out.push("  return out;\n}\n\n")
     out.push("@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n  return in.col;\n}\n")
     out

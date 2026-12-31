@@ -79,6 +79,10 @@ test "wgsl emitter generates balanced 3d d3q19 compute and render shaders" {
     assert vol.contains("sqrt(f.y / range)") && vol.contains("sign(f.z) * sqrt(abs(f.z) / range)")
     assert vol.contains("show_iso")
 
+    let particles = emit_particle_render_wgsl()
+    assert balanced_braces(particles) && balanced_parens(particles)
+    assert particles.contains("out.col.a *= smoothstep(0.01, 0.03, pace)")
+
     let mesh = emit_mesh_render_wgsl()
     assert balanced_braces(mesh) && balanced_parens(mesh)
     assert mesh.contains("fwidth(in.bary)")

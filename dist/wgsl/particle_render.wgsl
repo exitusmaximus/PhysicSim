@@ -115,10 +115,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
   var out: VsOut;
   out.clip = ru.view_proj * vec4<f32>(sample.xyz, 1.0);
   out.col = vec4<f32>(ink, age * age * 0.9 * min(strength, 1.0) * bright);
-  if (distance(trails[iid * tl].xyz, trails[iid * tl + tl - 1u].xyz) < 0.5 * ru.params1.x) {
-    out.col = vec4<f32>(0.5, 0.62, 0.76, select(0.0, 0.8 * bright, seg == 0u));
-    out.clip.x += 0.004 * f32(end_i) * out.clip.w;
-  }
+  let pace = sample_fields(trails[iid * tl].xyz).x / ru.params0.x;
+  out.col.a *= smoothstep(0.01, 0.03, pace);
   return out;
 }
 
