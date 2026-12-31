@@ -145,7 +145,7 @@ fn direction(q: u32) -> vec3<i32> {
 
 fn velocities(rho: f32, momentum: vec3<f32>) -> vec3<f32> {
   let v = momentum * (1.0 / max(rho, 0.05));
-  return clamp(select(vec3<f32>(0.0), v, v == v), vec3<f32>(-0.25), vec3<f32>(0.25));
+  return clamp(select(vec3<f32>(0.0), v, v == v), vec3<f32>(-0.55), vec3<f32>(0.55));
 }
 
 struct State {

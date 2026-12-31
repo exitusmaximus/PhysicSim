@@ -664,9 +664,9 @@ function showSettings(live) {
   showEnclosure();
   $("preset").value = config.preset;
   $("gridVal").value = config.grid + " cells";
-  $("inletVal").value = config.inlet.toFixed(3);
+  $("inletVal").value = config.inlet.toFixed(3) + " cells/step";
   const minima = [[0.2, 0.3, 0.15], [0.04, 0.04, 0.04], [0.2, 0.2, 0.2]][config.mode];
-  $("windVal").value = config.wind.toFixed(3);
+  $("windVal").value = config.wind.toFixed(3) + " cells/step";
   $("windRow").hidden = config.mode !== 2;
   $("outPort").disabled = config.mode === 2;
   ["up", "down", "side"].forEach((id, i) => { $(id).min = minima[i]; });
@@ -759,6 +759,7 @@ async function receive(data) {
   c.outPort = info[17];
   const limits = [];
   if (info[14] < c.inlet - 1e-6) limits.push("Inlet speed held at " + info[14].toFixed(3) + ": air leaves about " + info[20].toFixed(1) + "× faster than it enters");
+  if (info[14] * info[20] > 0.2 + 1e-6) limits.push("Above 0.2 cells/step the air compresses as it does near the speed of sound (0.577), so forces are only rough" + (info[14] * info[20] > 0.4 + 1e-6 ? ". Above 0.4 the solver also becomes unstable" : ""));
   if (Math.abs(info[19] / c.re - 1) > 0.01) limits.push("Friction at walls follows this Reynolds number. Wakes away from walls act like Re ≈ " + (+info[19].toPrecision(3)));
   const across = info[21] * (scene.capacity ? 2 : 1);
   if (across && across < 8) limits.push("The narrowest opening is only about " + across.toFixed(1) + " cells wide, so its flow is choked. Raise the longest base axis or shrink the enclosure");
@@ -795,9 +796,9 @@ async function boot() {
   $("setup").onchange = e => rebuild(e.target.id);
   $("enclosure").oninput = showEnclosure;
   $("grid").oninput = e => { $("gridVal").value = e.target.value + " cells"; };
-  $("inlet").oninput = e => { $("inletVal").value = (+e.target.value).toFixed(3); };
+  $("inlet").oninput = e => { $("inletVal").value = (+e.target.value).toFixed(3) + " cells/step"; };
   for (const id of turns) $(id).oninput = turnPart;
-  $("wind").oninput = e => { $("windVal").value = (+e.target.value).toFixed(3); };
+  $("wind").oninput = e => { $("windVal").value = (+e.target.value).toFixed(3) + " cells/step"; };
   $("display").oninput = e => {
     $("opacity").disabled = !$("volume").checked;
     $("threshold").disabled = !$("iso").checked;

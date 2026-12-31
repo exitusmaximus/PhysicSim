@@ -65,6 +65,16 @@ A linear stability analysis of this collision gives a limit of `tau − 0.5 ≈ 
 
 The price is thicker air at high inlet speed. Below about 0.06 the fixed floor `tau = 0.503` decides instead, so wakes are sharpest near 0.06.
 
+### High inlet speed
+
+Sound travels at 0.577 cells per step. A cube gave these drag values early in the run (987 steps), so read them as a comparison only:
+
+| Inlet speed | 0.06 | 0.10 | 0.15 | 0.20 | 0.25 | 0.30 | 0.40 | 0.50 |
+|---|---|---|---|---|---|---|---|---|
+| Drag | 0.90 | 0.95 | 0.88 | 0.97 | 1.07 | 1.17 | 1.27 | 1.29 |
+
+The stability analysis finds growing ripples somewhere between 0.40 and 0.45, whatever the viscosity. At 0.5 some cells hit the density limits (0.5 and 1.5). Local speed is capped at 0.55 along each axis.
+
 ### Walls (`slide`)
 
 Air slides along the real STL surface with the friction of the Werner-Wengle wall law at the chosen Reynolds number. If the grid resolves the slow layer, air sticks instead.
@@ -72,6 +82,7 @@ Air slides along the real STL surface with the friction of the Werner-Wengle wal
 - The factor 0.8 is deliberate: with full sliding, a sphere had no wake.
 - In sheltered cells the wall conserves air exactly. An earlier version lost 45% of the air in a pipe bend.
 - On outer surfaces a few percent of the faced air can leak.
+- A cell that is mostly wall can hold a small pocket of air in the refined grid. It must carry the "inside" mark when its surface faces air inside a duct. Without it, pockets along a pipe bend used the outdoor rule and reached six times the inlet speed. Internal mode marks every wall, so check Sealed inlet with refinement on.
 - The floor `tau = 0.503` prevents pressure stripes along stepped walls.
 
 ### Refinement

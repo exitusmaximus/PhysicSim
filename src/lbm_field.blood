@@ -121,7 +121,7 @@ pub struct LbmParams {
 }
 
 pub fn LbmParams.new(u_inlet: f32, reynolds: f32, char_len_cells: f32, inlet_dir: Vec3) -> LbmParams {
-    let u_clamped = std.f32.clamp(u_inlet, 0.005, 0.14)
+    let u_clamped = std.f32.clamp(u_inlet, 0.005, 0.5)
     let re = std.f32.max(reynolds, 5.0)
     let l_c = std.f32.max(char_len_cells, 4.0)
     let nu = u_clamped * l_c / re

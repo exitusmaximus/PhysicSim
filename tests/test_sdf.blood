@@ -324,3 +324,41 @@ test "turning a part turns its ports along and refits the enclosure" {
     assert after[11] < -0.99
     assert sim_free(h) == 0
 }
+
+test "the inner skin of a duct counts as inside, its outer skin does not" {
+    let tris = build_tube(0.3, 0.2, 0.6)
+    let pad = DomainPadding { upstream: 0.5, downstream: 0.6, lateral: 0.6 }
+    let (shifted, domain, dims) = build_domain_for_stl(tris, .External, pad, 40, .Z)?
+    let vox = voxelize_mesh(shifted, domain, dims, .External, [], 0, 0)
+    let z = (0.5 * (domain.stl_min_z + domain.stl_max_z) / domain.h).to_u64()
+    let mid_x = 0.5 * (domain.stl_min_x + domain.stl_max_x)
+    let mid_y = 0.5 * (domain.stl_min_y + domain.stl_max_y)
+    let inner: u32 = 0
+    let outer: u32 = 0
+    for y in 0..dims.ny { for x in 0..dims.nx {
+        let i = cell_index(dims, x, y, z)
+        if vox.cell_type[i] != CELL_SOLID || vox.wall[i] == 0 { continue }
+        let a = (x.to_f32() + 0.5) * domain.h - mid_x
+        let b = (y.to_f32() + 0.5) * domain.h - mid_y
+        let r = (a * a + b * b).sqrt()
+        if r < 0.2 + 0.7 * domain.h { inner += 1; assert vox.wall[i] >= SHELTERED }
+        if r > 0.3 - 0.7 * domain.h { outer += 1; assert vox.wall[i] < SHELTERED }
+    } }
+    assert inner > 10
+    assert outer > 10
+}
+
+test "an inlet speed up to 0.5 is kept, and a narrow outlet never exceeds the chosen speed" {
+    let info: [f32; 24] = [0.0; 24]
+    let h = sim_init(24, 0, 0, 0.5, 200.0, 0.3, 0.3, 0.3)
+    assert sim_get_domain_info(h, mut info) == 23
+    assert info[14] == 0.5
+    assert sim_free(h) == 0
+    // A Venturi pipe with a narrower outlet than inlet, or equal ports: 0.1 stays the limit unless more is asked for.
+    for ask in [0.05f32, 0.5] {
+        let pipe = sim_init(32, 1, 1, ask, 200.0, 0.1, 0.1, 0.1)
+        assert sim_get_domain_info(pipe, mut info) == 23
+        assert info[14] * info[20] < std.f32.max(0.1, ask) + 0.0001
+        assert sim_free(pipe) == 0
+    }
+}

@@ -8,7 +8,7 @@ priv fn clamp_lbm_u(v: f32) -> f32 {
     if v.is_nan() || v.is_infinite() {
         0.0
     } else {
-        std.f32.clamp(v, -0.25, 0.25)
+        std.f32.clamp(v, -0.55, 0.55)
     }
 }
 

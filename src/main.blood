@@ -160,7 +160,8 @@ priv fn build_state_from_tris(
     }
     let narrowing = port_narrowing(mode, openings, inlet_id, outlet_id)
     // The lattice is only accurate well below its speed of sound, also in the narrower port.
-    let u_max = MAX_PORT_SPEED / narrowing
+    // A higher setting is a deliberate choice, so it may be reached there but not exceeded.
+    let u_max = std.f32.max(MAX_PORT_SPEED, u_inlet) / narrowing
     let params = LbmParams.new(if mode == .External { u_inlet } else { std.f32.min(u_inlet, u_max) }, reynolds, char_cells, inlet_dir)
     params.driven = mode != .External
     // Still until sim_set_wind.

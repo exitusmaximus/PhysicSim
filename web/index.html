@@ -185,8 +185,8 @@
               <option value="512">2× · 512 blocks</option><option value="1024" selected>2× · 1024 blocks</option>
             </select>
           </label>
-          <div class="range"><div class="row"><label for="inlet">Inlet speed</label><output id="inletVal" for="inlet">0.060</output></div><input id="inlet" type="range" min="0.01" max="0.1" step="0.005" value="0.06"></div>
-          <div class="range" id="windRow" hidden><div class="row"><label for="wind">Outside air speed</label><output id="windVal" for="wind">0.000</output></div><input id="wind" type="range" min="0" max="0.1" step="0.005" value="0" title="Air flowing past the part along the flow axis. 0 is still air"></div>
+          <div class="range"><div class="row"><label for="inlet">Inlet speed</label><output id="inletVal" for="inlet">0.060 cells/step</output></div><input id="inlet" type="range" title="How many grid cells the air crosses per time step. Sound crosses 0.577, so stay at 0.2 or below for real air speeds well under the speed of sound" min="0.01" max="0.5" step="0.005" value="0.06"></div>
+          <div class="range" id="windRow" hidden><div class="row"><label for="wind">Outside air speed</label><output id="windVal" for="wind">0.000 cells/step</output></div><input id="wind" type="range" min="0" max="0.1" step="0.005" value="0" title="Air flowing past the part along the flow axis. 0 is still air"></div>
           <label class="row">Reynolds number<input type="number" id="re" min="5" max="10000000" value="200000" required></label>
           <div id="effective" hidden></div>
         </section>

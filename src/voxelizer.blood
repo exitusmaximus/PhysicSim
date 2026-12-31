@@ -667,8 +667,20 @@ pub fn voxelize_mesh(
         let inner = mark_sheltered(dims, wall_mask)
         for i in 0..n {
             if sdf[i].abs() < 1.5 * h {
-                wall[i] = pack_normal(tris[nearest[i].to_u64()].normal)
-                if inner[i] == 1 || mode == .Internal { wall[i] += SHELTERED }
+                let normal = tris[nearest[i].to_u64()].normal
+                wall[i] = pack_normal(normal)
+                let inside = inner[i] == 1 || mode == .Internal
+                // A cell that is mostly wall can still hold a pocket of air. It belongs to the air its surface faces.
+                if cell_type[i] == CELL_SOLID {
+                    let (x, y, z) = (i % dims.nx, i / dims.nx % dims.ny, i / dims.slice_cells())
+                    for k in 0..27 {
+                        let (a, b, c) = (x + k % 3, y + k / 3 % 3, z + k / 9)
+                        if a == 0 || b == 0 || c == 0 || a > dims.nx || b > dims.ny || c > dims.nz { continue }
+                        let step = Vec3 { x: (k % 3).to_f32() - 1.0, y: (k / 3 % 3).to_f32() - 1.0, z: (k / 9).to_f32() - 1.0 }
+                        if Vec3.dot(step, normal) > 0.5 && inner[cell_index(dims, a - 1, b - 1, c - 1)] == 1 { inside = true }
+                    }
+                }
+                if inside { wall[i] += SHELTERED }
             }
         }
     }
