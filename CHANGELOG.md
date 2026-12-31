@@ -2,6 +2,17 @@
 
 Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
 
+## 0.12.0 · 2026-12-31
+
+Simpler controls.
+
+- The panel follows the work: Part, Air, what drives it, Accuracy and speed, Port readings, View. Only controls that do something in the chosen setup are shown.
+- One control per thing: Driven by replaces Air source and Cycle, Space around the part replaces Enclosure size and Domain padding, and Volume (10 to 500%) sets all inlets together.
+- Sliders for engine speed and frequency.
+- Changing the space, grid or angle no longer closes up narrow pipes.
+- Engine pulses start with the sharp burst of an opening exhaust valve and last 240° (four-stroke) or 180° (two-stroke).
+- The top bar shows how much slower than real pulses play, and spare GPU time goes into playing them faster.
+
 ## 0.11.0 · 2026-12-31
 
 Engine speed that behaves like an engine.

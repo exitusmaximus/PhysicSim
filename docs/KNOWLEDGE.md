@@ -113,7 +113,7 @@ Each inlet's speed is trimmed, by −20% to +60%, for the way the grid rounds it
 
 Outlets are metered two cells inside the mouth: air flowing back in reaches the mouth from all sides, so a meter there misses part of it.
 
-For engines `setPulseSpeed` sets the peak speed so that a pulse carries one cylinder of gas, up to 0.42 cells per step at the inlet cells (`MAX_DRIVE`). At 0.6 the density hit its limit of 2. The 4-into-1 exhaust with 250 cm³ cylinders at 500 °C, pulse length 100%:
+For engines `setPulseSpeed` sets the peak speed so that a pulse carries one cylinder of gas, up to 0.36 cells per step at the inlet cells, 0.25 for a speaker (`maxDrive`). At 0.42 a valve pulse at full volume took the density to its limit of 2. Valve pulses, since 0.12.0, start with a burst (`signal`, last argument), and `VALVE` is their mean over their peak. The 4-into-1 exhaust with 250 cm³ cylinders at 500 °C, smooth half-turn pulses as in 0.11.0:
 
 | Engine speed | Peak inlet speed | Outflow over a cycle, cells/step | Highest pressure at an inlet, lattice units |
 |---|---|---|---|
@@ -122,9 +122,11 @@ For engines `setPulseSpeed` sets the peak speed so that a pulse carries one cyli
 
 The 3000 rpm row was measured before the inlets held mass flow, which matters little at that pressure. At 9000 rpm, after two cycles, the outflow was 8% below the inflow.
 
+Speed of play: one time step is about 7 µs of real time on this part, and the test Mac does about 170 steps a second with fine walls, so 6000 rpm runs 850 to 1200 times slower than real. Without them it reached 360 times. `keepPace` adds steps per frame while the picture stays smooth. With coarse walls the outlet reads about 17% below the inlets.
+
 ### Parts made of several bodies
 
-The 4-into-1 exhaust (`parts/`, 31 overlapping bodies, bores about 39 mm, walls about 2 mm) failed in 0.9.0 because the default box left it 12 mm cells. The bores closed on the grid and the page fell back to external flow. `fit` in the worker now picks the box and grid. At 128 cells (6.9 mm) the outflow is within 1% of the inflow.
+The 4-into-1 exhaust (`parts/`, 31 overlapping bodies, bores about 39 mm, walls about 2 mm) failed in 0.9.0 because the default box left it 12 mm cells. The bores closed on the grid and the page fell back to external flow. `fit` in the worker now picks the box and grid, on every rebuild. At 128 cells (6.9 mm) the outflow is within 1% of the inflow.
 
 A gap between two bodies leaks if a layer of cell centers lands in it, so it depends on the grid. `seal_thin_walls` closes gaps up to a quarter of a cell.
 

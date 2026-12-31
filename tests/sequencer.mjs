@@ -16,8 +16,14 @@ near(signal(row(1), 7.3, 1, false), 1);             // never shut
 near(signal(row(1), 0.25, 1, true), 1);             // a pure tone pushes, then pulls
 near(signal(row(1), 0.75, 1, true), -1);
 
-// Half a liter through a 1000 mm² port in 10 ms is 50 m/s on average and π/2 times that at the peak.
-const pulseSpeed = Function("return " + source.match(/const pulseSpeed = (.*);/)[1])();
-near(pulseSpeed(500, 20, 1000, 0.01), 25 * Math.PI);
-near(pulseSpeed(500, 20, 1000, 0.005), 50 * Math.PI);        // twice the engine speed, twice the air speed
-near(pulseSpeed(500, 313.15, 1000, 0.01), 50 * Math.PI);     // twice as hot, twice the volume
+// A valve opens with a burst that peaks early, and carries VALVE of its peak on average.
+const VALVE = +source.match(/const VALVE = (.*);/)[1];
+const valve = Array.from({ length: 1000 }, (_, i) => signal(row(1, 0, 0, 0), (i + 0.5) / 1000, 1, false, true));
+assert(Math.abs(Math.max(...valve) - 1) < 1e-3 && valve.indexOf(Math.max(...valve)) < 150);
+assert(Math.abs(valve.reduce((a, x) => a + x) / 1000 - VALVE) < 1e-3);
+
+// Half a liter through a 1000 mm² port in 10 ms is 50 m/s on average, and more at the peak.
+const pulseSpeed = Function("VALVE", "return " + source.match(/const pulseSpeed = (.*);/)[1])(VALVE);
+near(pulseSpeed(500, 20, 1000, 0.01), 50 / VALVE);
+near(pulseSpeed(500, 20, 1000, 0.005), 100 / VALVE);        // twice the engine speed, twice the air speed
+near(pulseSpeed(500, 313.15, 1000, 0.01), 100 / VALVE);     // twice as hot, twice the volume
