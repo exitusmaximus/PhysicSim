@@ -217,6 +217,7 @@
       </fieldset>
     </aside>
   </main>
-  <script type="module" src="./host.js"></script>
+  <!-- GitHub Pages lets browsers keep files for ten minutes. A new address each time gets the current script. -->
+  <script type="module">import("./host.js?" + Date.now());</script>
 </body>
 </html>
