@@ -121,9 +121,6 @@ fn density(p: vec3<f32>) -> f32 {
   let i = at(c);
   let m = moments[i];
   let fast = max(params.u_inlet, abs(params.wind));
-  let shown = params.field & 7u;
-  // Deflection gathers the trails where air is pushed off its path.
-  if (shown == 4u) { return 0.05 + 0.95 * smoothstep(0.04, 0.3, length(m.xy) / fast); }
   var change = 0.0;
   for (var q = 0u; q < 6u; q++) {
     var n = vec3<i32>(c);
@@ -138,18 +135,14 @@ fn density(p: vec3<f32>) -> f32 {
   let cells = f32(max(params.nx, max(params.ny, params.nz)));
   var share = smoothstep(0.03, 0.4, change * cells / 96.0);
   // Pressure also shows where it has built up, even where it changes gently.
-  if (shown == 2u) { share = max(share, smoothstep(0.05, 0.5, abs(m.w - 1.0) / (1.5 * fast * fast))); }
+  if (params.field == 2u) { share = max(share, smoothstep(0.05, 0.5, abs(m.w - 1.0) / (1.5 * fast * fast))); }
   return 0.05 + 0.95 * share;
 }
 
 // Even seeds anywhere in the air, odd ones at the inlets and the openings.
-// w is the number of the inlet plus one, or 0. The source view only shows air from inlets that blow.
-fn spawn_pos(seed: u32) -> vec4<f32> {
-  let nowhere = vec4<f32>(-1.0, -1.0, -1.0, 0.0);
-  let from_inlet = (params.field & 7u) == 5u;
+fn spawn_pos(seed: u32) -> vec3<f32> {
   if ((seed & 1u) == 0u) {
-    if (from_inlet) { return nowhere; }
-    return vec4<f32>(vec3<f32>(rand01(seed), rand01(seed + 17u), rand01(seed + 29u)) * vec3<f32>(params.lx, params.ly, params.lz), 0.0);
+    return vec3<f32>(rand01(seed), rand01(seed + 17u), rand01(seed + 29u)) * vec3<f32>(params.lx, params.ly, params.lz);
   }
   let pick = hash_u32(seed) % params.num_inlet_cells;
   let cidx = inlet_cells[pick];
@@ -161,13 +154,10 @@ fn spawn_pos(seed: u32) -> vec4<f32> {
   let jx = (rand01(seed + 13u) - 0.5) * params.h * 0.8;
   let jy = (rand01(seed + 29u) - 0.5) * params.h * 0.8;
   let jz = (rand01(seed + 47u) - 0.5) * params.h * 0.8;
-  let slot = (cell_type[cidx] >> 12u) & 15u;
-  let inlet = (cell_type[cidx] & 7u) == 2u;
-  if (from_inlet && !(inlet && params.drive[slot].w > 0.0)) { return nowhere; }
-  let dir = params.drive[slot].xyz;
+  let dir = params.drive[(cell_type[cidx] >> 12u) & 15u].xyz;
   let start = (vec3<f32>(f32(x), f32(y), f32(z)) + 0.5) * params.h + vec3<f32>(jx, jy, jz);
   let ahead = start + dir * params.h * 0.75;
-  return vec4<f32>(select(start, ahead, in_fluid(ahead)), select(0.0, f32(slot + 1u), inlet));
+  return select(start, ahead, in_fluid(ahead));
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -179,10 +169,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let seed = pid * 1973u + params.step_idx * 9277u + 1u;
   let cur = trails[base];
   let rank = rand01(pid + 7u);
-  let from_inlet = (params.field & 7u) == 5u;
-  let source = floor(cur.w * 0.5);
-  let shown = select(rank < density(cur.xyz), (source > 0.0), from_inlet);
-  let bright = min(mix(cur.w - 2.0 * source, f32(shown), 0.04), 1.0);
+  let bright = min(mix(cur.w, f32(rank < density(cur.xyz)), 0.04), 1.0);
   if (cur.w > 0.0 && bright > 0.02 && (params.step_idx + pid) % 4096u != 0u) {
     let dt = params.particle_dt * params.h;
     let mid = cur.xyz + sample_vel(cur.xyz) * (dt * 0.5);
@@ -190,14 +177,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let next_pos = cur.xyz + vel * dt;
     if (in_fluid(mid) && in_fluid(next_pos)) {
       for (var k = tl - 1u; k > 0u; k--) { trails[base + k] = trails[base + k - 1u]; }
-      trails[base] = vec4<f32>(next_pos, bright + 2.0 * source);
+      trails[base] = vec4<f32>(next_pos, bright);
       return;
     }
   }
   var born = vec4<f32>(0.0);
   for (var k = 0u; k < 8u; k++) {
     let p = spawn_pos(hash_u32(seed + k * 7919u));
-    if (in_fluid(p.xyz) && (from_inlet || rank < density(p.xyz))) { born = vec4<f32>(p.xyz, 0.05 + 2.0 * p.w); break; }
+    if (in_fluid(p) && rank < density(p)) { born = vec4<f32>(p, 0.05); break; }
   }
   for (var k = 0u; k < tl; k++) { trails[base + k] = born; }
 }

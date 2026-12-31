@@ -49,7 +49,6 @@
     #reading { white-space: pre; color: #eaf1fa; background: #0a1018db; border-radius: 5px; padding: 6px 9px; }
     .ramp { height: 6px; margin: 7px 0 5px; border-radius: 2px; background: linear-gradient(90deg, #23171b, #4958dd, #2f9ef5, #27d7c3, #4ef983, #96fa50, #dfdc32, #ffa323, #f45c17, #b82008, #900d00); }
     .vorticity .ramp { background: linear-gradient(90deg, #122046, #267af0, #12d2c4, #ffeb73); }
-    .deflection .ramp { background: linear-gradient(90deg, #606eff, #46d796, #ff8c32); }
     .pressure .ramp { background: linear-gradient(90deg, #2053ff, #2fbdff 37.5%, #e2eaf2, #ffae46 62.5%, #f03623); }
     #status { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); text-align: center; width: max-content; max-width: 90%; padding: 13px 20px; background: #121b26f7; border: 1px solid #405369; border-radius: 8px; }
     #status:empty, [hidden] { display: none !important; }
@@ -92,7 +91,6 @@
     #cycleNote, #meterScale { font-size: 12px; }
     #meterRows { display: grid; gap: 10px; }
     #meterRows canvas { height: 44px; margin-top: 4px; cursor: crosshair; touch-action: auto; }
-    .plain .ramp, .plain .row { display: none; }
     #effective { color: #ffbe87; font-size: 12px; }
     .key { gap: 7px; }
     .key::before { content: ""; display: inline-block; height: 8px; width: 8px; border-radius: 50%; background: var(--key, var(--accent)); }
@@ -195,7 +193,7 @@
           <details>
             <summary>Accuracy and speed</summary>
             <div class="range" id="gridRow"><div class="row"><label for="grid">Cells along the box</label><output id="gridVal" for="grid">96</output></div><input id="grid" type="range" min="24" max="160" step="8" value="96"></div>
-            <label class="row">Walls<select id="budget"><option value="1024" selected>Fine cells</option><option value="0">Coarse · faster</option></select></label>
+            <label class="row">Walls<select id="budget"><option value="0" selected>Coarse</option><option value="1024">Fine cells · slower</option></select></label>
             <label class="row">Reynolds number<input type="number" id="re" min="5" max="10000000" value="200000" required></label>
             <div id="gridNote"></div>
           </details>
@@ -234,7 +232,7 @@
           <h2>View</h2>
           <div class="pair">
             <label>As<select id="section"><option value="">Full 3D</option><option value="X">X section</option><option value="Y">Y section</option><option value="Z">Z section</option></select></label>
-            <label>Show<select id="field"><option value="0">Speed</option><option value="1">Turbulence</option><option value="2">Pressure</option><option value="3">Vortices</option><option value="4">Deflection</option><option value="5">Source</option></select></label>
+            <label>Show<select id="field"><option value="0">Speed</option><option value="1">Turbulence</option><option value="2">Pressure</option><option value="3">Vortices</option></select></label>
           </div>
           <label class="row">Up axis<select id="vertical" title="The STL axis that points up on screen"><option>X</option><option>Y</option><option selected>Z</option></select></label>
           <div class="range" id="positionRow" hidden>

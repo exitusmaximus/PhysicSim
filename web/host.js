@@ -526,9 +526,6 @@ function cameraControls() {
 // Simulation axis that points up on screen.
 const upAxis = () => axes[config.axis].indexOf($("vertical").value);
 
-// The same for deflection, which is measured across the flow: a flow along the up axis needs another one.
-const liftAxis = () => upAxis() === 2 ? 1 : upAxis();
-
 function orbitView(aspect) {
   const { info, views } = scene;
   const [lx, ly, lz] = info, f = 2.8;
@@ -614,12 +611,11 @@ function updateView() {
     camera.fit = 0;
   }
   const volume = $("volume").checked, iso = $("iso").checked, mesh = $("mesh").value;
-  // The source view colors only the trails. Its other colors show speed.
-  const chosen = +$("field").value, field = chosen === 5 ? 0 : chosen, bySource = chosen === 5 && !section;
+  const field = +$("field").value;
   const pulsed = pulsing();
-  const max = [views[39], speed * (config.mode ? 2 : 1), pulsed ? 0.6 * speed : config.mode ? Math.max(speed * speed * info[20] ** 2, 1.2 * (scene.back ?? 0), scene.wind ** 2) : 1.5 * speed * speed, , speed * (config.mode ? 1 : 0.5)][field] ?? speed * (config.mode ? 2 : 1);
+  const max = [views[39], speed * (config.mode ? 2 : 1), pulsed ? 0.6 * speed : config.mode ? Math.max(speed * speed * info[20] ** 2, 1.2 * (scene.back ?? 0), scene.wind ** 2) : 1.5 * speed * speed][field] ?? speed * (config.mode ? 2 : 1);
   views[35] = max;
-  flags.set([section ? 2 : volume, iso, chosen, TRAIL], 44);
+  flags.set([section ? 2 : volume, iso, field, TRAIL], 44);
   if (section) sectionView(section, width / height);
   else orbitView(width / height);
   views.set([scene.wind || speed, +$("threshold").value, +$("opacity").value, mesh === "solid" ? 1 : mesh === "glass" ? 0.2 : 0], 48);
@@ -628,7 +624,7 @@ function updateView() {
 
   const min = field === 2 ? -max : 0;
   const real = realScale();
-  const unit = [real.speed, real.curl, real.pressure, real.curl, real.speed][field];
+  const unit = [real.speed, real.curl, real.pressure, real.curl][field];
   // Every field but speed has a root scale, on both sides of zero for pressure.
   const value = t => {
     const x = min ? 2 * t - 1 : t;
@@ -638,16 +634,6 @@ function updateView() {
   $("low").textContent = value(0);
   $("mid").textContent = value(0.5);
   $("high").textContent = value(1);
-  if (field === 4) {
-    const up = axes[config.axis][liftAxis()];
-    $("quantity").textContent = "Deflection · full color at " + value(1) + " m/s";
-    $("low").textContent = "−" + up;
-    $("mid").textContent = "sideways";
-    $("high").textContent = "+" + up;
-  }
-  if (bySource) $("quantity").textContent = "Trails colored by the inlet they came from";
-  $("legend").classList.toggle("plain", bySource);
-  $("legend").classList.toggle("deflection", field === 4);
   $("legend").classList.toggle("vorticity", field === 1 || field === 3);
   $("legend").classList.toggle("pressure", field === 2);
   $("legend").hidden = !(section || volume || iso || $("vectors").checked || $("particles").checked);
@@ -717,14 +703,14 @@ function frame() {
   if (stopped) return;
   const s = scene;
   if (s && (playing || dirty)) {
-    const field = +$("field").value, shown = field + 8 * liftAxis();
+    const field = +$("field").value;
     if (loop?.done) replayLoop(s);
     if (running()) {
       keepPace(s);
       for (let i = 1; i < pace.batches && running(); i++) {
         const enc = device.createCommandEncoder();
         drive(s);
-        simulate(s, enc, regridDue(s), shown, false);
+        simulate(s, enc, regridDue(s), field, false);
         device.queue.submit([enc.finish()]);
       }
     } else pace.frames = 0;
@@ -739,8 +725,8 @@ function frame() {
     const readInlet = canRead && live && config.mode;
     // A zoom or plane change can arrive while a paused frame is still reading back.
     if (cursor && !canRead && !playing) dirty = true;
-    if (live || !s.ready || s.ints[24] !== shown) {
-      simulate(s, enc, regrid, shown);
+    if (live || !s.ready || s.ints[24] !== field) {
+      simulate(s, enc, regrid, field);
       if (readCount) enc.copyBufferToBuffer(s.grid, 0, s.stats, 0, 16);
     }
     if (sample) {
@@ -802,11 +788,9 @@ function frame() {
           const real = realScale();
           const number = x => (x && Math.abs(x) < 0.0001 ? x.toExponential(2) : +x.toPrecision(3)).toString().padStart(10);
           $("reading").textContent = fluid < 0.5 ? "Outside fluid" :
-            "Speed    " + number(speed * real.speed) + " m/s" + (field === 4
-              ? "\nDeflected" + number(curl * real.speed) + " m/s" +
-                "\nAlong +" + axes[config.axis][liftAxis()] + " " + number(pressure * real.speed) + " m/s"
-              : (field === 3 ? "\nVortex   " : "\nTurbulent") + number(curl * real.curl) + " 1/s" +
-                "\nPressure " + number(pressure * real.pressure) + " Pa");
+            "Speed    " + number(speed * real.speed) + " m/s" +
+            (field === 3 ? "\nVortex   " : "\nTurbulent") + number(curl * real.curl) + " 1/s" +
+            "\nPressure " + number(pressure * real.pressure) + " Pa";
         }
       }).catch(err => { if (scene === s && !stopped) fail(err); });
     }
@@ -1522,7 +1506,7 @@ async function boot() {
   $("display").oninput = e => {
     $("opacity").disabled = !$("volume").checked;
     $("threshold").disabled = !$("iso").checked;
-    if (e.target.id === "field") $("threshold").value = [0.38, 0.35, 0.6, 0.45, 0.6, 0.38][+$("field").value];
+    if (e.target.id === "field") $("threshold").value = [0.38, 0.35, 0.6, 0.45][+$("field").value];
     if (e.target.id === "vertical") fitView(true);
     if (e.target.id === "section") {
       showViewControls();

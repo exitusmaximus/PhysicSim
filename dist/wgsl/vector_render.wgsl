@@ -98,7 +98,7 @@ fn read_scalar(f: vec4<f32>, mode: u32) -> f32 {
   let range = ru.cam_pos.w * max(f.w, 0.5);
   // Root scales keep a weak wake visible next to the strong values at the part.
   if (mode == 2u) { return 0.5 + 0.5 * sign(f.z) * sqrt(abs(f.z) / range); }
-  if (mode != 0u && mode != 5u) { return sqrt(f.y / range); }
+  if (mode != 0u) { return sqrt(f.y / range); }
   return f.x / ru.cam_pos.w;
 }
 
@@ -123,14 +123,7 @@ fn field_color(value: f32, mode: u32) -> vec3<f32> {
 }
 
 fn paint(f: vec4<f32>, mode: u32) -> vec3<f32> {
-  let value = read_scalar(f, mode);
-  if (mode != 4u) { return field_color(value, mode); }
-  // The hue tells where the air is pushed: up, sideways or down.
-  let up = clamp(f.z / max(f.y, 0.000001), -1.0, 1.0);
-  let side = vec3<f32>(70, 215, 150);
-  let hue = mix(side, select(vec3<f32>(96, 110, 255), vec3<f32>(255, 140, 50), up > 0.0), abs(up)) / 255.0;
-  // The root scale would blow up ripples of a percent or two of the wind, so start above them.
-  return mix(vec3<f32>(0.05, 0.08, 0.14), hue, clamp((value - 0.2) * 1.6, 0.0, 1.0));
+  return field_color(read_scalar(f, mode), mode);
 }
 const WALL = 0xffffffffu;
 

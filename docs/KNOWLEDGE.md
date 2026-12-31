@@ -134,11 +134,9 @@ A gap between two bodies leaks if a layer of cell centers lands in it, so it dep
 
 ## Views
 
-- **Deflection** is the speed across the flow axis. It is hidden below about 2% of the wind (4% of the full-color speed in external flow).
 - **Vortices** uses the Q criterion, so shear along walls does not count.
 - **Turbulence** is the size of the curl. The code still calls it vorticity. Steady shear along walls counts too.
-- **Source** colors only the trails; volume and sections show speed. A trail carries its inlet's number in `w`, as brightness + 2 × number. The colors are in `SOURCE` (particle shader) and `sources` (`host.js`); change both.
-- Trails gather where speed or pressure changes, where pressure has built up (pressure view), or where air is deflected (deflection view).
+- Trails gather where speed or pressure changes, or where pressure has built up (pressure view).
 
 ## Mistakes not to repeat
 

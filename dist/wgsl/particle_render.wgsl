@@ -64,7 +64,7 @@ fn read_scalar(f: vec4<f32>, mode: u32) -> f32 {
   let range = ru.cam_pos.w * max(f.w, 0.5);
   // Root scales keep a weak wake visible next to the strong values at the part.
   if (mode == 2u) { return 0.5 + 0.5 * sign(f.z) * sqrt(abs(f.z) / range); }
-  if (mode != 0u && mode != 5u) { return sqrt(f.y / range); }
+  if (mode != 0u) { return sqrt(f.y / range); }
   return f.x / ru.cam_pos.w;
 }
 
@@ -89,19 +89,8 @@ fn field_color(value: f32, mode: u32) -> vec3<f32> {
 }
 
 fn paint(f: vec4<f32>, mode: u32) -> vec3<f32> {
-  let value = read_scalar(f, mode);
-  if (mode != 4u) { return field_color(value, mode); }
-  // The hue tells where the air is pushed: up, sideways or down.
-  let up = clamp(f.z / max(f.y, 0.000001), -1.0, 1.0);
-  let side = vec3<f32>(70, 215, 150);
-  let hue = mix(side, select(vec3<f32>(96, 110, 255), vec3<f32>(255, 140, 50), up > 0.0), abs(up)) / 255.0;
-  // The root scale would blow up ripples of a percent or two of the wind, so start above them.
-  return mix(vec3<f32>(0.05, 0.08, 0.14), hue, clamp((value - 0.2) * 1.6, 0.0, 1.0));
+  return field_color(read_scalar(f, mode), mode);
 }
-const SOURCE = array<vec3<f32>, 10>(vec3<f32>(0.0), vec3<f32>(0.2, 0.55, 0.93), vec3<f32>(0.91, 0.4, 0.14), vec3<f32>(0.0, 0.66, 0.53),
-  vec3<f32>(0.82, 0.56, 0.02), vec3<f32>(0.89, 0.3, 0.55), vec3<f32>(0.04, 0.67, 0.14), vec3<f32>(0.6, 0.53, 0.94),
-  vec3<f32>(0.92, 0.38, 0.39), vec3<f32>(0.61, 0.67, 0.75));
-
 struct VsOut {
   @builtin(position) clip: vec4<f32>,
   @location(0) col: vec4<f32>,
@@ -118,18 +107,16 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
   let mode = ru.flags.z;
   let here = sample_fields(sample.xyz);
   let value = read_scalar(here, mode);
-  var ink = paint(here, mode);
+  let ink = paint(here, mode);
   var strength = 1.0;
   if (mode == 2u) { strength = 0.2 + 2.8 * abs(value - 0.5); }
-  if (mode == 3u || mode == 4u) { strength = 0.1 + 1.5 * value; }
-  let source = floor(trails[iid * tl].w * 0.5);
-  let bright = trails[iid * tl].w - 2.0 * source;
-  if (mode == 5u) { ink = SOURCE[min(u32(source), 9u)]; strength = f32(source > 0.0); }
+  if (mode == 3u) { strength = 0.1 + 1.5 * value; }
+  let bright = trails[iid * tl].w;
   var out: VsOut;
   out.clip = ru.view_proj * vec4<f32>(sample.xyz, 1.0);
   out.col = vec4<f32>(ink, age * age * 0.9 * min(strength, 1.0) * bright);
   if (distance(trails[iid * tl].xyz, trails[iid * tl + tl - 1u].xyz) < 0.5 * ru.params1.x) {
-    out.col = vec4<f32>(0.5, 0.62, 0.76, select(0.0, 0.8 * bright * f32(mode != 5u || source > 0.0), seg == 0u));
+    out.col = vec4<f32>(0.5, 0.62, 0.76, select(0.0, 0.8 * bright, seg == 0u));
     out.clip.x += 0.004 * f32(end_i) * out.clip.w;
   }
   return out;

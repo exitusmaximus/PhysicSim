@@ -57,7 +57,7 @@ test "wgsl emitter generates balanced 3d d3q19 compute and render shaders" {
     assert balanced_braces(vort) && balanced_parens(vort)
     assert vort.contains("texture_storage_3d<rgba16float, write>")
     assert vort.contains("textureStore(fields, p, quantities")
-    assert vort.contains("if ((params.field & 7u) == 3u)") && vort.contains("if ((params.field & 7u) == 4u)")
+    assert vort.contains("if (params.field == 3u)")
     assert vort.contains("textureStore(detail, dest, quantities")
     assert vort.contains("if (i < cell_count()) { return base_curl(c, i); }")
     assert vort.contains("min(a, b) < vec3<u32>(cell_count())")
@@ -75,7 +75,7 @@ test "wgsl emitter generates balanced 3d d3q19 compute and render shaders" {
     assert vol.contains("textureSampleLevel(detail, linear_filter")
     assert vol.contains("section_color(in.ndc)")
     assert vol.contains("fn sample_point()") && vol.contains("on_plane(ru.cam_pos.xy)")
-    assert vol.contains("paint(f, ru.flags.z)") && vol.contains("if (mode != 4u) { return field_color(value, mode); }")
+    assert vol.contains("paint(f, ru.flags.z)") && vol.contains("return field_color(read_scalar(f, mode), mode);")
     assert vol.contains("sqrt(f.y / range)") && vol.contains("sign(f.z) * sqrt(abs(f.z) / range)")
     assert vol.contains("show_iso")
 

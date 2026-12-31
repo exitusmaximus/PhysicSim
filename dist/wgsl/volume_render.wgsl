@@ -61,7 +61,7 @@ fn read_scalar(f: vec4<f32>, mode: u32) -> f32 {
   let range = ru.cam_pos.w * max(f.w, 0.5);
   // Root scales keep a weak wake visible next to the strong values at the part.
   if (mode == 2u) { return 0.5 + 0.5 * sign(f.z) * sqrt(abs(f.z) / range); }
-  if (mode != 0u && mode != 5u) { return sqrt(f.y / range); }
+  if (mode != 0u) { return sqrt(f.y / range); }
   return f.x / ru.cam_pos.w;
 }
 
@@ -86,14 +86,7 @@ fn field_color(value: f32, mode: u32) -> vec3<f32> {
 }
 
 fn paint(f: vec4<f32>, mode: u32) -> vec3<f32> {
-  let value = read_scalar(f, mode);
-  if (mode != 4u) { return field_color(value, mode); }
-  // The hue tells where the air is pushed: up, sideways or down.
-  let up = clamp(f.z / max(f.y, 0.000001), -1.0, 1.0);
-  let side = vec3<f32>(70, 215, 150);
-  let hue = mix(side, select(vec3<f32>(96, 110, 255), vec3<f32>(255, 140, 50), up > 0.0), abs(up)) / 255.0;
-  // The root scale would blow up ripples of a percent or two of the wind, so start above them.
-  return mix(vec3<f32>(0.05, 0.08, 0.14), hue, clamp((value - 0.2) * 1.6, 0.0, 1.0));
+  return field_color(read_scalar(f, mode), mode);
 }
 @group(0) @binding(3) var<storage, read> grid: Grid;
 @group(0) @binding(4) var detail: texture_3d<f32>;
@@ -211,7 +204,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       var intensity = v_norm;
       if (field_mode == 2u) { intensity = 3.0 * pow(abs(2.0 * v_norm - 1.0), 1.5); }
       if (field_mode == 3u) { intensity = 2.0 * v_norm; }
-      if (field_mode == 4u) { intensity = 4.0 * pow(max(v_norm - 0.2, 0.0), 1.2); }
       if (field_mode == 0u && ru.grid_dims.w == 0u) { intensity = 0.09 + abs(v_norm - ru.params0.x / ru.domain_size.w) * 2.8; }
       let dens = intensity * vol_gain * (dt / length(ru.domain_size.xyz)) * 9.0;
       let a_s = clamp(dens, 0.0, 0.45) * (1.0 - alpha);

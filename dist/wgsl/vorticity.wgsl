@@ -105,7 +105,7 @@ fn tile(slot: u32) -> vec3<u32> {
   return vec3<u32>(slot % 8u, (slot / 8u) % 8u, slot / 64u) * 10u;
 }
 fn curl(dx: vec3<f32>, dy: vec3<f32>, dz: vec3<f32>) -> f32 {
-  if ((params.field & 7u) == 3u) {
+  if (params.field == 3u) {
     // Q criterion: rotation left over after shear, which walls are full of, is taken out.
     // Scaled to equal the curl in air that turns like a solid body.
     let q = dx.x * dx.x + dy.y * dy.y + dz.z * dz.z + 2.0 * (dy.x * dx.y + dz.x * dx.z + dz.y * dy.z);
@@ -115,10 +115,6 @@ fn curl(dx: vec3<f32>, dy: vec3<f32>, dz: vec3<f32>) -> f32 {
 }
 
 fn quantities(v: vec4<f32>, omega: f32) -> vec4<f32> {
-  if ((params.field & 7u) == 4u) {
-    // Deflection: speed across the flow axis and its share along the up axis, from field >> 3.
-    return vec4<f32>(length(v.xyz), length(v.xy), v[params.field >> 3u], 1.0);
-  }
   return vec4<f32>(length(v.xyz), omega, (v.w - 1.0) / 3.0, 1.0);
 }
 

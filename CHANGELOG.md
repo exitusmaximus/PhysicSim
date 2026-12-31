@@ -2,6 +2,11 @@
 
 Newest first. Git starts at 0.7.0, so older versions cannot be checked out. Their entries were written afterwards from the plan and the work log. Dates are local time.
 
+## 0.15.0 · 2026-12-31
+
+- Runs start with coarse walls. Fine cells are a choice under Accuracy and speed.
+- The Deflection and Source views are gone.
+
 ## 0.14.2 · 2026-12-31
 
 - Coarse walls follow the same wall friction as fine ones. Before, air stuck to every coarse wall, which made wakes about 35% too wide.
